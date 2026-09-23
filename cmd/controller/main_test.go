@@ -11,11 +11,11 @@ import (
 	"time"
 
 	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
-	"github.com/nektos/act/pkg/model"
 	"github.com/myers/drawbar/pkg/config"
-	"github.com/myers/drawbar/pkg/server"
 	"github.com/myers/drawbar/pkg/labels"
+	"github.com/myers/drawbar/pkg/server"
 	"github.com/myers/drawbar/pkg/types"
+	"github.com/nektos/act/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -385,8 +385,8 @@ func TestCollectSecrets(t *testing.T) {
 		},
 		Context: &structpb.Struct{
 			Fields: map[string]*structpb.Value{
-				"token":                structpb.NewStringValue("github-token"),
-				"gitea_runtime_token":  structpb.NewStringValue("runtime-token"),
+				"token":               structpb.NewStringValue("github-token"),
+				"gitea_runtime_token": structpb.NewStringValue("runtime-token"),
 			},
 		},
 	}
@@ -963,7 +963,7 @@ func TestBuildGitHubEnv(t *testing.T) {
 
 func TestBuildGitHubEnv_OIDC(t *testing.T) {
 	taskCtx := map[string]*structpb.Value{
-		"server_url": structpb.NewStringValue("https://gitea.example.com"),
+		"server_url":                             structpb.NewStringValue("https://gitea.example.com"),
 		"forgejo_actions_id_token_request_token": structpb.NewStringValue("oidc-jwt-token"),
 		"forgejo_actions_id_token_request_url":   structpb.NewStringValue("https://gitea.example.com/api/actions/_apis/pipelines/workflows/1/idtoken"),
 	}
@@ -1143,4 +1143,3 @@ func TestExtractCacheInfo_NoCacheStep(t *testing.T) {
 		t.Errorf("expected empty result, got key=%q paths=%v", key, paths)
 	}
 }
-

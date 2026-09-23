@@ -254,11 +254,11 @@ func TestEnsureRegistered_ExistingCredentials(t *testing.T) {
 	}))
 
 	client, err := EnsureRegistered(ctx, RegisterConfig{
-		Endpoint: server.URL,
-		Name:     "runner",
-		Labels:   []string{"ubuntu"},
-		Version:  "1.0",
-		Store:    store,
+		Endpoint:      server.URL,
+		Name:          "runner",
+		Labels:        []string{"ubuntu"},
+		Version:       "1.0",
+		Store:         store,
 		FetchInterval: time.Second,
 		HTTPTimeout:   5 * time.Second,
 	})

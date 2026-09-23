@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/nektos/act/pkg/model"
 	"github.com/myers/drawbar/pkg/types"
+	"github.com/nektos/act/pkg/model"
 )
 
 // ActionMeta contains the parsed action.yml plus resolved execution info.
@@ -159,6 +159,7 @@ func tryReadActionFile(path string) (*model.Action, error) {
 	defer f.Close()
 	return model.ReadAction(f)
 }
+
 // ExpandCtx carries state through recursive composite action expansion.
 type ExpandCtx struct {
 	Cache      *ActionCache

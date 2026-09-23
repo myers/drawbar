@@ -40,8 +40,8 @@ const defaultLogErrorTerminationTimeout = 30 * time.Second
 type WatchConfig struct {
 	PollInterval time.Duration
 	Executor     PodExecutor                // optional; defaults to SPDYExecutor
-	Streamer     LogStreamer                 // optional; defaults to K8sLogStreamer
-	CommandProc  *reporter.CommandProcessor  // optional; if set, parses workflow commands from log lines
+	Streamer     LogStreamer                // optional; defaults to K8sLogStreamer
+	CommandProc  *reporter.CommandProcessor // optional; if set, parses workflow commands from log lines
 	// LogErrorTerminationTimeout bounds the wait for the runner container
 	// to reach Terminated after the log stream ends — both on a non-EOF
 	// error (mid-stream apiserver disconnect) and on clean EOF (container
@@ -186,7 +186,6 @@ func watchJobWith(ctx context.Context, client kubernetes.Interface, executor Pod
 	return result, nil
 }
 
-
 // streamStateFileWith reads state events from the state-agent sidecar's
 // stdout (via the kubelet log endpoint) and routes each newline-terminated
 // state event into rep. The state-agent runs `/shim/entrypoint tail
@@ -279,7 +278,6 @@ func streamLogs(ctx context.Context, streamer LogStreamer, namespace, podName, c
 		}
 	}
 }
-
 
 // routeStateEvent dispatches a state event to the reporter.
 func routeStateEvent(event types.StateEvent, rep *reporter.Reporter) {

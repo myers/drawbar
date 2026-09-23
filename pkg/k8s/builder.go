@@ -24,7 +24,7 @@ type ServiceSpec struct {
 	Ports           []int32
 	Cmd             []string                // overrides Docker ENTRYPOINT
 	Args            []string                // overrides Docker CMD (appended to entrypoint)
-	SecurityContext *corev1.SecurityContext  // nil = use default hardened context
+	SecurityContext *corev1.SecurityContext // nil = use default hardened context
 }
 
 // JobSecretMount describes a k8s Secret to mount into job pods.

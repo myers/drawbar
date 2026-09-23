@@ -21,13 +21,13 @@ type StepSpec struct {
 	Stage           string // StageMain, StagePre or StagePost
 	Group           string // ID of the workflow step this spec came from; set by the controller
 	Name            string
-	Shell           string            // "sh", "bash", "python"
+	Shell           string // "sh", "bash", "python"
 	Script          string
-	Args            []string          // direct exec mode (no shell); mutually exclusive with Script
+	Args            []string // direct exec mode (no shell); mutually exclusive with Script
 	Env             map[string]string
-	Image           string            // optional image override (for Docker actions)
-	Cmd             []string          // optional command override (for Docker actions)
-	ActionDir       string            // if set, mount this action from cache PVC
+	Image           string   // optional image override (for Docker actions)
+	Cmd             []string // optional command override (for Docker actions)
+	ActionDir       string   // if set, mount this action from cache PVC
 	ContinueOnError bool
 	If              string  // raw if: expression for runtime evaluation
 	TimeoutMinutes  float64 // 0 means no per-step timeout
@@ -92,7 +92,7 @@ type ManifestStep struct {
 	Env             map[string]string `json:"env"`
 	WorkDir         string            `json:"workdir"`
 	ContinueOnError bool              `json:"continueOnError"`
-	If              string            `json:"if,omitempty"`       // raw expression for runtime evaluation
+	If              string            `json:"if,omitempty"`             // raw expression for runtime evaluation
 	TimeoutMinutes  float64           `json:"timeoutMinutes,omitempty"` // 0 means no per-step timeout
 	// Stage and Group tie the pre, main and post specs of one workflow step
 	// together. The entrypoint shares GITHUB_STATE across a group as STATE_*

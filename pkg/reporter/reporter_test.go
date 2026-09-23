@@ -15,12 +15,12 @@ import (
 
 // mockClient implements the Client interface for testing.
 type mockClient struct {
-	mu       sync.Mutex
-	logCalls []*runnerv1.UpdateLogRequest
+	mu        sync.Mutex
+	logCalls  []*runnerv1.UpdateLogRequest
 	taskCalls []*runnerv1.UpdateTaskRequest
-	logErr   error
-	taskErr  error
-	taskResp *runnerv1.UpdateTaskResponse
+	logErr    error
+	taskErr   error
+	taskResp  *runnerv1.UpdateTaskResponse
 	// ackFunc allows tests to control the ACK index dynamically.
 	ackFunc func(req *runnerv1.UpdateLogRequest) int64
 }

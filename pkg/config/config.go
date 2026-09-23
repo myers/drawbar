@@ -11,7 +11,7 @@ import (
 )
 
 type Config struct {
-	Server  ServerConfig  `yaml:"server"`
+	Server   ServerConfig   `yaml:"server"`
 	Runner   RunnerConfig   `yaml:"runner"`
 	Cache    CacheConfig    `yaml:"cache"`
 	Snapshot SnapshotConfig `yaml:"snapshot"`
@@ -48,18 +48,18 @@ type JobSecret struct {
 
 type CacheConfig struct {
 	Enabled     bool   `yaml:"enabled"`      // default: true
-	Dir         string `yaml:"dir"`           // cache storage directory, default: /cache
-	Port        uint16 `yaml:"port"`          // cache proxy listen port, default: 9300
-	ServiceName string `yaml:"service_name"`  // k8s Service name for cache (set via CACHE_SERVICE_NAME)
+	Dir         string `yaml:"dir"`          // cache storage directory, default: /cache
+	Port        uint16 `yaml:"port"`         // cache proxy listen port, default: 9300
+	ServiceName string `yaml:"service_name"` // k8s Service name for cache (set via CACHE_SERVICE_NAME)
 }
 
 // SnapshotConfig controls ZFS-backed workspace caching via VolumeSnapshot CRD.
 type SnapshotConfig struct {
 	Enabled       bool   `yaml:"enabled"`        // default: false
-	Class         string `yaml:"class"`           // VolumeSnapshotClass name
-	StorageClass  string `yaml:"storage_class"`   // StorageClass for PVCs created from snapshots
-	Size          string `yaml:"size"`            // PVC size (e.g., "10Gi"), default: "10Gi"
-	RetentionDays int    `yaml:"retention_days"`  // GC threshold, default: 7
+	Class         string `yaml:"class"`          // VolumeSnapshotClass name
+	StorageClass  string `yaml:"storage_class"`  // StorageClass for PVCs created from snapshots
+	Size          string `yaml:"size"`           // PVC size (e.g., "10Gi"), default: "10Gi"
+	RetentionDays int    `yaml:"retention_days"` // GC threshold, default: 7
 }
 
 type LogConfig struct {

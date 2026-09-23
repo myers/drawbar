@@ -12,9 +12,9 @@ import (
 	"time"
 
 	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
+	"connectrpc.com/connect"
 	"github.com/myers/drawbar/pkg/reporter"
 	"github.com/myers/drawbar/pkg/types"
-	"connectrpc.com/connect"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -336,7 +336,6 @@ func TestWaitForContainerRunning_AlreadyTerminated(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-
 func TestRouteStateEvent_Start(t *testing.T) {
 	rep := newTestReporter(1, 2)
 	routeStateEvent(types.StateEvent{Event: "start", Step: 0, Name: "Build"}, rep)
@@ -354,7 +353,6 @@ func TestRouteStateEvent_End_Failure(t *testing.T) {
 	rep.StartStep(0)
 	routeStateEvent(types.StateEvent{Event: "end", Step: 0, Name: "Build", ExitCode: 1}, rep)
 }
-
 
 // --- streamLogs ---
 
@@ -607,10 +605,10 @@ func (r *recordingExecutor) callAt(i int) []string {
 // StreamLogs and records which container was asked for. Used by the
 // state-stream-via-logs tests (bug 026 refactor).
 type recordingLogStreamer struct {
-	mu        sync.Mutex
-	calls     []string // container names requested
-	output    string
-	err       error
+	mu     sync.Mutex
+	calls  []string // container names requested
+	output string
+	err    error
 }
 
 func (r *recordingLogStreamer) StreamLogs(_ context.Context, _, _, container string) (io.ReadCloser, error) {

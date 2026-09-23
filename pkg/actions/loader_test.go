@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/nektos/act/pkg/model"
 	"github.com/myers/drawbar/pkg/types"
+	"github.com/nektos/act/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -98,8 +98,8 @@ func TestBuildActionEnv(t *testing.T) {
 		Dir: "actions-cache-v4",
 		Action: &model.Action{
 			Inputs: map[string]model.Input{
-				"path":    {Default: "."},
-				"my-key":  {Default: "default-key"},
+				"path":       {Default: "."},
+				"my-key":     {Default: "default-key"},
 				"no-default": {},
 			},
 			Runs: model.ActionRuns{

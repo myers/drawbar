@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nektos/act/pkg/model"
 	"github.com/myers/drawbar/pkg/types"
+	"github.com/nektos/act/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -127,7 +127,7 @@ func TestExecuteStep_ShellMode(t *testing.T) {
 	defer func() { runCommand = origRunner }()
 
 	step := StepDef{Command: "echo hello", Shell: ""}
-	code := executeStep(context.Background(), step,map[string]string{"PATH": "/usr/bin"})
+	code := executeStep(context.Background(), step, map[string]string{"PATH": "/usr/bin"})
 	assert.Equal(t, 0, code)
 	require.NotNil(t, captured)
 	assert.Equal(t, "/bin/sh", captured.Path)
@@ -145,7 +145,7 @@ func TestExecuteStep_BashMode(t *testing.T) {
 	defer func() { runCommand = origRunner }()
 
 	step := StepDef{Command: "echo hello", Shell: "bash"}
-	executeStep(context.Background(), step,map[string]string{"PATH": "/usr/bin"})
+	executeStep(context.Background(), step, map[string]string{"PATH": "/usr/bin"})
 	require.NotNil(t, captured)
 	assert.Contains(t, captured.Path, "bash")
 }
@@ -197,7 +197,7 @@ func TestExecuteStep_DirectArgs(t *testing.T) {
 	defer func() { runCommand = origRunner }()
 
 	step := StepDef{Args: []string{"/usr/bin/git", "clone", "repo"}}
-	code := executeStep(context.Background(), step,map[string]string{})
+	code := executeStep(context.Background(), step, map[string]string{})
 	assert.Equal(t, 0, code)
 	require.NotNil(t, captured)
 	assert.Equal(t, captured.Args[0], "/usr/bin/git")
@@ -212,7 +212,7 @@ func TestExecuteStep_NonExecError(t *testing.T) {
 	defer func() { runCommand = origRunner }()
 
 	step := StepDef{Command: "false"}
-	code := executeStep(context.Background(), step,map[string]string{"PATH": "/usr/bin"})
+	code := executeStep(context.Background(), step, map[string]string{"PATH": "/usr/bin"})
 	// Non-ExitError returns 1.
 	assert.Equal(t, 1, code)
 }
@@ -227,7 +227,7 @@ func TestExecuteStep_WorkDir(t *testing.T) {
 	defer func() { runCommand = origRunner }()
 
 	step := StepDef{Command: "pwd", WorkDir: "/tmp"}
-	executeStep(context.Background(), step,map[string]string{"PATH": "/usr/bin"})
+	executeStep(context.Background(), step, map[string]string{"PATH": "/usr/bin"})
 	assert.Equal(t, "/tmp", captured.Dir)
 }
 
@@ -241,7 +241,7 @@ func TestExecuteStep_DefaultWorkDir(t *testing.T) {
 	defer func() { runCommand = origRunner }()
 
 	step := StepDef{Command: "pwd"}
-	executeStep(context.Background(), step,map[string]string{"PATH": "/usr/bin"})
+	executeStep(context.Background(), step, map[string]string{"PATH": "/usr/bin"})
 	assert.Equal(t, "/workspace", captured.Dir)
 }
 

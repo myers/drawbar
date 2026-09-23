@@ -33,7 +33,7 @@ func newTestManager() (*Manager, *fake.Clientset, *snapshotfake.Clientset) {
 
 func TestHashCacheKey(t *testing.T) {
 	h := HashCacheKey("rust-target-abc123")
-	assert.Len(t, h, 32) // 16 bytes = 32 hex chars
+	assert.Len(t, h, 32)                                   // 16 bytes = 32 hex chars
 	assert.Equal(t, h, HashCacheKey("rust-target-abc123")) // deterministic
 	assert.NotEqual(t, h, HashCacheKey("different-key"))
 }
@@ -232,4 +232,3 @@ func TestGarbageCollect(t *testing.T) {
 	_, err = snapClient.SnapshotV1().VolumeSnapshots("test-ns").Get(ctx, "old-snap", metav1.GetOptions{})
 	assert.Error(t, err)
 }
-

@@ -8,11 +8,11 @@ import (
 	"net/http"
 	_ "net/http/pprof" // registers /debug/pprof/* on http.DefaultServeMux; we mount it explicitly below
 	"os"
-	"strings"
 	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -28,10 +28,10 @@ import (
 	"github.com/myers/drawbar/pkg/cache"
 	"github.com/myers/drawbar/pkg/config"
 	"github.com/myers/drawbar/pkg/expressions"
-	"github.com/myers/drawbar/pkg/server"
 	"github.com/myers/drawbar/pkg/k8s"
 	"github.com/myers/drawbar/pkg/labels"
 	"github.com/myers/drawbar/pkg/reporter"
+	"github.com/myers/drawbar/pkg/server"
 	"github.com/myers/drawbar/pkg/snapshot"
 	"github.com/myers/drawbar/pkg/types"
 
@@ -41,9 +41,9 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 )
 
@@ -242,22 +242,22 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 
 	// Create task handler.
 	handler := makeTaskHandler(TaskHandlerConfig{
-		K8sClient:        deps.k8sClient,
-		RestConfig:       deps.restConfig,
+		K8sClient:       deps.k8sClient,
+		RestConfig:      deps.restConfig,
 		ServerClient:    serverClient,
-		Labels:           deps.labels,
-		Namespace:        deps.namespace,
-		Timeout:          cfg.Runner.Timeout,
-		GitCloneURL:      cfg.Runner.GitCloneURL,
-		ActionsURL:       cfg.Runner.ActionsURL,
-		ControllerImage:  cfg.Runner.ControllerImage,
-		CacheHandler:     cacheHandler,
-		JobSecrets:       cfg.Runner.JobSecrets,
-		ActionCache:      actionCache,
-		WatchConfig:      deps.watchCfg,
-		SnapshotManager:  snapMgr,
-		ActiveJobs:       &activeJobs,
-		AptProxyURL:      cfg.Runner.AptProxyURL,
+		Labels:          deps.labels,
+		Namespace:       deps.namespace,
+		Timeout:         cfg.Runner.Timeout,
+		GitCloneURL:     cfg.Runner.GitCloneURL,
+		ActionsURL:      cfg.Runner.ActionsURL,
+		ControllerImage: cfg.Runner.ControllerImage,
+		CacheHandler:    cacheHandler,
+		JobSecrets:      cfg.Runner.JobSecrets,
+		ActionCache:     actionCache,
+		WatchConfig:     deps.watchCfg,
+		SnapshotManager: snapMgr,
+		ActiveJobs:      &activeJobs,
+		AptProxyURL:     cfg.Runner.AptProxyURL,
 	})
 
 	// Create poller.
@@ -565,22 +565,22 @@ func startCacheServer(cfg config.CacheConfig) (*cache.Handler, error) {
 
 // TaskHandlerConfig holds all dependencies for the task handler.
 type TaskHandlerConfig struct {
-	K8sClient        kubernetes.Interface
-	RestConfig       *rest.Config
+	K8sClient       kubernetes.Interface
+	RestConfig      *rest.Config
 	ServerClient    *server.Client
-	Labels           labels.Labels
-	Namespace        string
-	Timeout          time.Duration
-	GitCloneURL      string
-	ActionsURL       string
-	ControllerImage  string
-	CacheHandler     *cache.Handler
-	JobSecrets       []config.JobSecret
-	ActionCache      *actions.ActionCache
-	WatchConfig      k8s.WatchConfig    // optional; zero value uses defaults
-	SnapshotManager  *snapshot.Manager   // optional; nil = no ZFS snapshot cache
-	ActiveJobs       *atomic.Int64       // shared counter for metrics endpoint
-	AptProxyURL      string              // injected as http_proxy/HTTP_PROXY into job pods
+	Labels          labels.Labels
+	Namespace       string
+	Timeout         time.Duration
+	GitCloneURL     string
+	ActionsURL      string
+	ControllerImage string
+	CacheHandler    *cache.Handler
+	JobSecrets      []config.JobSecret
+	ActionCache     *actions.ActionCache
+	WatchConfig     k8s.WatchConfig   // optional; zero value uses defaults
+	SnapshotManager *snapshot.Manager // optional; nil = no ZFS snapshot cache
+	ActiveJobs      *atomic.Int64     // shared counter for metrics endpoint
+	AptProxyURL     string            // injected as http_proxy/HTTP_PROXY into job pods
 }
 
 // makeTaskHandler returns a TaskHandler that executes workflow jobs as k8s Jobs.
@@ -684,11 +684,11 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 				}
 
 				// Interpolate with: and env: values — action input defaults
-			// (e.g., actions/checkout's token: ${{ github.token }}) contain
-			// expressions that must be resolved before execution.
-			interpolatedWith := eval.InterpolateMap(step.With)
-			interpolatedEnv := eval.InterpolateMap(step.GetEnv())
-			actionSpecs, err := meta.ToStepSpecs(interpolatedWith, interpolatedEnv, ectx)
+				// (e.g., actions/checkout's token: ${{ github.token }}) contain
+				// expressions that must be resolved before execution.
+				interpolatedWith := eval.InterpolateMap(step.With)
+				interpolatedEnv := eval.InterpolateMap(step.GetEnv())
+				actionSpecs, err := meta.ToStepSpecs(interpolatedWith, interpolatedEnv, ectx)
 				if err != nil {
 					slog.Error("failed to build action steps", "action", ref.String(), "error", err)
 					reportFailure(ctx, cfg.ServerClient, task, fmt.Sprintf("Failed to build action %s: %v", ref.String(), err))
@@ -696,12 +696,12 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 				}
 
 				// Interpolate action input defaults (from action.yml) that may
-			// contain expressions like ${{ github.token }}.
-			for i := range actionSpecs {
-				actionSpecs[i].Env = eval.InterpolateMap(actionSpecs[i].Env)
-			}
+				// contain expressions like ${{ github.token }}.
+				for i := range actionSpecs {
+					actionSpecs[i].Env = eval.InterpolateMap(actionSpecs[i].Env)
+				}
 
-			for _, as := range actionSpecs {
+				for _, as := range actionSpecs {
 					workflowSteps[workflowIdx].Specs = append(workflowSteps[workflowIdx].Specs, types.StepSpec{
 						Name:            as.Name,
 						Stage:           as.Stage,
@@ -849,21 +849,21 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		}
 
 		k8sJob, err := k8s.BuildJob(k8s.JobConfig{
-			TaskID:           task.GetId(),
-			RunID:            runID,
-			JobName:          parsed.JobID,
-			Namespace:        cfg.Namespace,
-			Image:            image,
-			ControllerImage:  cfg.ControllerImage,
-			Steps:            steps,
-			BaseEnv:          baseEnv,
-			Services:         services,
-			Timeout:          timeoutSecs,
-			Actions:          actionFetches,
-			JobSecrets:       secretMounts,
-			EvalContext:      evalCtx,
-			SnapshotPVCName:  snapshotPVCName,
-			SnapshotPaths:    snapshotPaths,
+			TaskID:          task.GetId(),
+			RunID:           runID,
+			JobName:         parsed.JobID,
+			Namespace:       cfg.Namespace,
+			Image:           image,
+			ControllerImage: cfg.ControllerImage,
+			Steps:           steps,
+			BaseEnv:         baseEnv,
+			Services:        services,
+			Timeout:         timeoutSecs,
+			Actions:         actionFetches,
+			JobSecrets:      secretMounts,
+			EvalContext:     evalCtx,
+			SnapshotPVCName: snapshotPVCName,
+			SnapshotPaths:   snapshotPaths,
 		})
 		if err != nil {
 			slog.Error("failed to build k8s job", "error", err)

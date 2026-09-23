@@ -3,9 +3,9 @@ package expressions
 import (
 	"strings"
 
+	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
 	"github.com/nektos/act/pkg/exprparser"
 	"github.com/nektos/act/pkg/model"
-	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
 )
 
 // BuildGithubContext extracts a GithubContext from the task's Context protobuf struct.
@@ -75,8 +75,8 @@ func BuildEnvironment(task *runnerv1.Task, jobEnv map[string]string) *exprparser
 	}
 
 	return &exprparser.EvaluationEnvironment{
-		Github:  ghc,
-		Env:     jobEnv,
+		Github: ghc,
+		Env:    jobEnv,
 		Job: &model.JobContext{
 			Status: "success", // Default: no failures yet.
 		},

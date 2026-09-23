@@ -25,14 +25,14 @@ type Client interface {
 // Reporter batches log rows and step state updates, sending them
 // periodically to Forgejo via UpdateLog and UpdateTask.
 type Reporter struct {
-	client   Client
-	taskID   int64
-	state    *runnerv1.TaskState
-	logRows  []*runnerv1.LogRow
+	client    Client
+	taskID    int64
+	state     *runnerv1.TaskState
+	logRows   []*runnerv1.LogRow
 	logOffset int
-	mu       sync.Mutex
-	interval time.Duration
-	cancel   context.CancelFunc
+	mu        sync.Mutex
+	interval  time.Duration
+	cancel    context.CancelFunc
 
 	// currentStep tracks which step is currently active for log routing.
 	currentStep int

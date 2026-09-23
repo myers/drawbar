@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/myers/drawbar/pkg/k8s"
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	snapshotclient "github.com/kubernetes-csi/external-snapshotter/client/v8/clientset/versioned"
+	"github.com/myers/drawbar/pkg/k8s"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -23,11 +23,11 @@ import (
 )
 
 const (
-	labelManagedBy  = "app.kubernetes.io/managed-by"
-	labelRepository = "drawbar.dev/repository"
-	labelCacheKey   = "drawbar.dev/cache-key"
+	labelManagedBy   = "app.kubernetes.io/managed-by"
+	labelRepository  = "drawbar.dev/repository"
+	labelCacheKey    = "drawbar.dev/cache-key"
 	annotationKeyRaw = "drawbar.dev/cache-key-raw"
-	managerName     = "drawbar"
+	managerName      = "drawbar"
 )
 
 // Manager handles workspace snapshot lifecycle.
@@ -337,4 +337,3 @@ func mergeLabels(extra, defaults map[string]string) map[string]string {
 	}
 	return out
 }
-

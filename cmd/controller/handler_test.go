@@ -17,11 +17,11 @@ import (
 
 	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
 	"code.gitea.io/actions-proto-go/runner/v1/runnerv1connect"
+	"connectrpc.com/connect"
 	"github.com/myers/drawbar/pkg/actions"
-	forgeserver "github.com/myers/drawbar/pkg/server"
 	"github.com/myers/drawbar/pkg/k8s"
 	"github.com/myers/drawbar/pkg/labels"
-	"connectrpc.com/connect"
+	forgeserver "github.com/myers/drawbar/pkg/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -35,9 +35,9 @@ import (
 
 // fakeForgejoServer creates an httptest server that handles UpdateLog and UpdateTask.
 type fakeForgejoServer struct {
-	mu        sync.Mutex
-	logCalls  int
-	taskCalls int
+	mu         sync.Mutex
+	logCalls   int
+	taskCalls  int
 	lastResult runnerv1.Result
 }
 
@@ -188,11 +188,11 @@ jobs:
 
 	// 6. Run handler.
 	handler := makeTaskHandler(TaskHandlerConfig{
-		K8sClient:     k8sClient,
+		K8sClient:    k8sClient,
 		ServerClient: forgejoClient,
-		Labels:        labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
-		Namespace:     "test-ns",
-		Timeout:       5 * time.Minute,
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
+		Timeout:      5 * time.Minute,
 		WatchConfig: k8s.WatchConfig{
 			PollInterval: 20 * time.Millisecond,
 			Executor:     executor,
@@ -233,10 +233,10 @@ func TestMakeTaskHandler_InvalidWorkflow(t *testing.T) {
 	}
 
 	handler := makeTaskHandler(TaskHandlerConfig{
-		K8sClient:     fake.NewSimpleClientset(),
+		K8sClient:    fake.NewSimpleClientset(),
 		ServerClient: forgejoClient,
-		Labels:        labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
-		Namespace:     "test-ns",
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
 	})
 
 	handler(context.Background(), task)
@@ -270,10 +270,10 @@ jobs:
 	}
 
 	handler := makeTaskHandler(TaskHandlerConfig{
-		K8sClient:     fake.NewSimpleClientset(),
+		K8sClient:    fake.NewSimpleClientset(),
 		ServerClient: forgejoClient,
-		Labels:        labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
-		Namespace:     "test-ns",
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
 	})
 
 	handler(context.Background(), task)
@@ -304,12 +304,12 @@ jobs:
 	}
 
 	handler := makeTaskHandler(TaskHandlerConfig{
-		K8sClient:     env.k8sClient,
+		K8sClient:    env.k8sClient,
 		ServerClient: env.forgejoClient,
-		Labels:        labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
-		Namespace:     "test-ns",
-		Timeout:       5 * time.Minute,
-		WatchConfig:   defaultWatchConfig(),
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
+		Timeout:      5 * time.Minute,
+		WatchConfig:  defaultWatchConfig(),
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -470,14 +470,14 @@ jobs:
 	}
 
 	handler := makeTaskHandler(TaskHandlerConfig{
-		K8sClient:     env.k8sClient,
+		K8sClient:    env.k8sClient,
 		ServerClient: env.forgejoClient,
-		Labels:        labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
-		Namespace:     "test-ns",
-		Timeout:       5 * time.Minute,
-		ActionsURL:    baseDir,
-		ActionCache:   actionCache,
-		WatchConfig:   defaultWatchConfig(),
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
+		Timeout:      5 * time.Minute,
+		ActionsURL:   baseDir,
+		ActionCache:  actionCache,
+		WatchConfig:  defaultWatchConfig(),
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -624,12 +624,12 @@ jobs:
 	}
 
 	handler := makeTaskHandler(TaskHandlerConfig{
-		K8sClient:     env.k8sClient,
+		K8sClient:    env.k8sClient,
 		ServerClient: env.forgejoClient,
-		Labels:        labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
-		Namespace:     "test-ns",
-		Timeout:       5 * time.Minute,
-		WatchConfig:   defaultWatchConfig(),
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
+		Timeout:      5 * time.Minute,
+		WatchConfig:  defaultWatchConfig(),
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -672,10 +672,10 @@ jobs:
 	}
 
 	handler := makeTaskHandler(TaskHandlerConfig{
-		K8sClient:     env.k8sClient,
+		K8sClient:    env.k8sClient,
 		ServerClient: env.forgejoClient,
-		Labels:        labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
-		Namespace:     "test-ns",
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
 	})
 
 	handler(context.Background(), task)
