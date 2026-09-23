@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/nektos/act/pkg/model"
+	"github.com/myers/drawbar/pkg/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -166,6 +167,9 @@ func TestToStepSpecs_Node_PreMainPost(t *testing.T) {
 	assert.Contains(t, specs[1].Args[1], "index.js")
 	assert.Contains(t, specs[2].Name, "Post")
 	assert.Contains(t, specs[2].Args[1], "cleanup.js")
+	assert.Equal(t, []string{types.StagePre, types.StageMain, types.StagePost},
+		[]string{specs[0].Stage, specs[1].Stage, specs[2].Stage})
+	assert.Equal(t, "always()", specs[2].If, "post-if defaults to always()")
 }
 
 func TestToStepSpecs_Node_NoMain(t *testing.T) {

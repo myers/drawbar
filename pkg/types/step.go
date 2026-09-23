@@ -7,8 +7,19 @@ import (
 
 // StepSpec describes a single workflow step.
 // Used by pkg/actions, pkg/k8s, and pkg/workflow.
+// Step stages. A node action with pre:/post: entries expands into one spec
+// per stage; the controller runs every pre spec before the first main spec
+// and every post spec after the last, in reverse order, as act does.
+const (
+	StageMain = ""
+	StagePre  = "pre"
+	StagePost = "post"
+)
+
 type StepSpec struct {
 	ID              string
+	Stage           string // StageMain, StagePre or StagePost
+	Group           string // ID of the workflow step this spec came from; set by the controller
 	Name            string
 	Shell           string            // "sh", "bash", "python"
 	Script          string
@@ -83,6 +94,11 @@ type ManifestStep struct {
 	ContinueOnError bool              `json:"continueOnError"`
 	If              string            `json:"if,omitempty"`       // raw expression for runtime evaluation
 	TimeoutMinutes  float64           `json:"timeoutMinutes,omitempty"` // 0 means no per-step timeout
+	// Stage and Group tie the pre, main and post specs of one workflow step
+	// together. The entrypoint shares GITHUB_STATE across a group as STATE_*
+	// env vars, and skips a post spec whose main spec (ID == Group) never ran.
+	Stage string `json:"stage,omitempty"`
+	Group string `json:"group,omitempty"`
 }
 
 // StateEvent is written to state.jsonl for the controller to track step lifecycle.

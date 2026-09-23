@@ -229,9 +229,11 @@ func (m *ActionMeta) nodeStepSpecs(env map[string]string) ([]types.StepSpec, err
 	// (e.g., INPUT_INCLUDE-HIDDEN-FILES), which breaks @actions/core getInput.
 	if action.Runs.Pre != "" {
 		specs = append(specs, types.StepSpec{
-			Name: fmt.Sprintf("Pre %s", m.Ref.String()),
-			Args: []string{"node", fmt.Sprintf("/actions/%s/%s", actionPath, action.Runs.Pre)},
-			Env:  env,
+			Name:  fmt.Sprintf("Pre %s", m.Ref.String()),
+			Stage: types.StagePre,
+			If:    action.Runs.PreIf,
+			Args:  []string{"node", fmt.Sprintf("/actions/%s/%s", actionPath, action.Runs.Pre)},
+			Env:   env,
 		})
 	}
 
@@ -245,10 +247,16 @@ func (m *ActionMeta) nodeStepSpecs(env map[string]string) ([]types.StepSpec, err
 	})
 
 	if action.Runs.Post != "" {
+		postIf := action.Runs.PostIf
+		if postIf == "" {
+			postIf = "always()"
+		}
 		specs = append(specs, types.StepSpec{
-			Name: fmt.Sprintf("Post %s", m.Ref.String()),
-			Args: []string{"node", fmt.Sprintf("/actions/%s/%s", actionPath, action.Runs.Post)},
-			Env:  env,
+			Name:  fmt.Sprintf("Post %s", m.Ref.String()),
+			Stage: types.StagePost,
+			If:    postIf,
+			Args:  []string{"node", fmt.Sprintf("/actions/%s/%s", actionPath, action.Runs.Post)},
+			Env:   env,
 		})
 	}
 

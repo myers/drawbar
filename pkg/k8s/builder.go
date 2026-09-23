@@ -327,6 +327,8 @@ func buildManifest(cfg JobConfig) types.Manifest {
 			ContinueOnError: s.ContinueOnError,
 			If:              s.If,
 			TimeoutMinutes:  s.TimeoutMinutes,
+			Stage:           s.Stage,
+			Group:           s.Group,
 		})
 	}
 	var cachePaths []string

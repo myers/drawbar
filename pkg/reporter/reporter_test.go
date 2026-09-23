@@ -587,3 +587,65 @@ func TestReporter_CloseSendsReadbackProbe(t *testing.T) {
 		"readback probe must carry no Steps so it cannot rewrite forge-side records")
 	assert.Equal(t, rep.taskID, probe.State.Id)
 }
+
+// Pre and post specs report against no step, and a two-part step reports
+// once: started by its first part, finished by its last.
+func TestReporter_StepMap(t *testing.T) {
+	mc := newMockClient()
+	rep := New(mc, 1, 2, time.Hour)
+	// manifest: pre, step0, step1 part a, step1 part b, post
+	rep.SetStepMap([]int{-1, 0, 1, 1, -1})
+
+	rep.StartStep(0)
+	rep.AddLog("pre")
+	rep.FinishStep(0, runnerv1.Result_RESULT_SUCCESS)
+
+	rep.StartStep(1)
+	rep.AddLog("step0")
+	rep.FinishStep(1, runnerv1.Result_RESULT_SUCCESS)
+
+	rep.StartStep(2)
+	rep.AddLog("step1 a")
+	rep.FinishStep(2, runnerv1.Result_RESULT_SUCCESS)
+	require.NoError(t, rep.Flush(context.Background()))
+	steps := mc.getTaskCalls()[0].State.Steps
+	assert.Equal(t, runnerv1.Result_RESULT_UNSPECIFIED, steps[1].Result, "step 1 isn't done until its last part")
+	started := steps[1].StartedAt.AsTime()
+
+	rep.StartStep(3)
+	rep.AddLog("step1 b")
+	rep.FinishStep(3, runnerv1.Result_RESULT_SKIPPED)
+
+	rep.StartStep(4)
+	rep.AddLog("post")
+	rep.FinishStep(4, runnerv1.Result_RESULT_FAILURE)
+
+	require.NoError(t, rep.Flush(context.Background()))
+	calls := mc.getTaskCalls()
+	steps = calls[len(calls)-1].State.Steps
+	require.Len(t, steps, 2)
+
+	assert.Equal(t, int64(1), steps[0].LogIndex)
+	assert.Equal(t, int64(1), steps[0].LogLength)
+	assert.Equal(t, runnerv1.Result_RESULT_SUCCESS, steps[0].Result)
+
+	assert.Equal(t, int64(2), steps[1].LogIndex)
+	assert.Equal(t, int64(2), steps[1].LogLength)
+	assert.Equal(t, runnerv1.Result_RESULT_SUCCESS, steps[1].Result, "a skipped part doesn't hide one that ran")
+	assert.Equal(t, started, steps[1].StartedAt.AsTime(), "the second part doesn't restart the step")
+	assert.NotNil(t, steps[1].StoppedAt)
+}
+
+func TestReporter_StepMap_FailureIsFinal(t *testing.T) {
+	mc := newMockClient()
+	rep := New(mc, 1, 1, time.Hour)
+	rep.SetStepMap([]int{0, 0, 0})
+
+	rep.StartStep(0)
+	rep.FinishStep(0, runnerv1.Result_RESULT_FAILURE)
+	// The entrypoint stops here: parts 1 and 2 never report.
+
+	require.NoError(t, rep.Flush(context.Background()))
+	steps := mc.getTaskCalls()[0].State.Steps
+	assert.Equal(t, runnerv1.Result_RESULT_FAILURE, steps[0].Result)
+}

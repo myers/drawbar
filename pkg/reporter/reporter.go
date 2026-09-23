@@ -37,6 +37,15 @@ type Reporter struct {
 	// currentStep tracks which step is currently active for log routing.
 	currentStep int
 	masker      *logMasker
+
+	// stepMap maps a manifest step index (what StartStep and FinishStep
+	// receive) to the forge step it reports against; -1 means none, so the
+	// output lands in the job log. nil means the identity. lastPart[i] is
+	// true for the last manifest step of its forge step; pending holds the
+	// merged result of the parts seen so far.
+	stepMap  []int
+	lastPart []bool
+	pending  map[int]runnerv1.Result
 }
 
 // logMasker replaces secret values with *** in log output.
@@ -138,17 +147,57 @@ func (r *Reporter) AddLog(content string) {
 	}
 }
 
-// StartStep marks a step as running.
-func (r *Reporter) StartStep(stepIdx int) {
+// SetStepMap sets which forge step each manifest step reports against, when
+// they differ: an action's pre and post specs report against none (-1), and
+// several specs of one expanded workflow step report against the same one.
+// A forge step then starts with its first spec and gets its result from its
+// last, or from the first failure.
+func (r *Reporter) SetStepMap(stepMap []int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	r.stepMap = stepMap
+	r.lastPart = make([]bool, len(stepMap))
+	seen := make(map[int]bool)
+	for i := len(stepMap) - 1; i >= 0; i-- {
+		if stepMap[i] >= 0 && !seen[stepMap[i]] {
+			seen[stepMap[i]] = true
+			r.lastPart[i] = true
+		}
+	}
+	r.pending = make(map[int]runnerv1.Result)
+}
+
+// forgeStep translates a manifest step index into a forge step index, and
+// reports whether it is the last manifest step of that forge step. It
+// returns -1 for a step that reports against none.
+func (r *Reporter) forgeStep(manifestIdx int) (int, bool) {
+	if r.stepMap == nil {
+		return manifestIdx, true
+	}
+	if manifestIdx < 0 || manifestIdx >= len(r.stepMap) {
+		return -1, false
+	}
+	return r.stepMap[manifestIdx], r.lastPart[manifestIdx]
+}
+
+// StartStep marks a step as running.
+func (r *Reporter) StartStep(manifestIdx int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	stepIdx, _ := r.forgeStep(manifestIdx)
 	if stepIdx < 0 || stepIdx >= len(r.state.Steps) {
+		// Pre and post output belongs to the job, not the last step.
+		r.currentStep = -1
 		return
 	}
 
 	r.currentStep = stepIdx
 	step := r.state.Steps[stepIdx]
+	if step.StartedAt != nil {
+		return
+	}
 	step.StartedAt = timestamppb.Now()
 
 	if r.state.StartedAt == nil {
@@ -157,17 +206,43 @@ func (r *Reporter) StartStep(stepIdx int) {
 }
 
 // FinishStep marks a step as completed with a result.
-func (r *Reporter) FinishStep(stepIdx int, result runnerv1.Result) {
+func (r *Reporter) FinishStep(manifestIdx int, result runnerv1.Result) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	stepIdx, last := r.forgeStep(manifestIdx)
 	if stepIdx < 0 || stepIdx >= len(r.state.Steps) {
 		return
+	}
+
+	if r.pending != nil {
+		result = mergeResult(r.pending[stepIdx], result)
+		r.pending[stepIdx] = result
+		// A failure is final, and the entrypoint may stop before the
+		// step's last part reports.
+		if !last && result != runnerv1.Result_RESULT_FAILURE {
+			return
+		}
 	}
 
 	step := r.state.Steps[stepIdx]
 	step.Result = result
 	step.StoppedAt = timestamppb.Now()
+}
+
+// mergeResult combines the results of two parts of one step: a failure in
+// any part fails the step, and a skipped part doesn't hide one that ran.
+func mergeResult(prev, next runnerv1.Result) runnerv1.Result {
+	switch {
+	case prev == runnerv1.Result_RESULT_FAILURE || next == runnerv1.Result_RESULT_FAILURE:
+		return runnerv1.Result_RESULT_FAILURE
+	case prev == runnerv1.Result_RESULT_SUCCESS || next == runnerv1.Result_RESULT_SUCCESS:
+		return runnerv1.Result_RESULT_SUCCESS
+	case next != runnerv1.Result_RESULT_UNSPECIFIED:
+		return next
+	default:
+		return prev
+	}
 }
 
 // Flush sends pending logs and state to Forgejo. Interim flush — the

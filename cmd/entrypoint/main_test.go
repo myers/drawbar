@@ -620,3 +620,80 @@ func TestWriteState_MultipleEvents(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
 	assert.Len(t, lines, 2)
 }
+
+// A post spec sees what its main spec saved via GITHUB_STATE as STATE_*,
+// and specs of other groups don't.
+func TestRunEntrypoint_GroupStateReachesPost(t *testing.T) {
+	workDir := t.TempDir()
+
+	manifest := types.Manifest{
+		Steps: []types.ManifestStep{
+			{ID: "step-0", Name: "checkout", Command: "checkout", Group: "step-0"},
+			{ID: "step-1", Name: "build", Command: "build", Group: "step-1"},
+			{ID: "step-0-post", Name: "Post checkout", Command: "cleanup", Group: "step-0",
+				Stage: types.StagePost, If: "always()"},
+		},
+		Context: &types.EvalContext{GitHub: &model.GithubContext{}},
+	}
+	manifestPath := filepath.Join(workDir, "manifest.json")
+	data, err := json.Marshal(manifest)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(manifestPath, data, 0o644))
+
+	envs := map[string]map[string]string{}
+	origRunner := runCommand
+	runCommand = func(cmd *exec.Cmd) error {
+		env := envSliceToMap(cmd.Env)
+		name := cmd.Args[len(cmd.Args)-1]
+		envs[name] = env
+		if name == "checkout" {
+			os.WriteFile(env["GITHUB_STATE"], []byte("isPost=true\n"), 0o644)
+		}
+		return nil
+	}
+	defer func() { runCommand = origRunner }()
+
+	ok := runEntrypoint(manifestPath, workDir)
+	assert.True(t, ok)
+	require.Contains(t, envs, "cleanup")
+	assert.Equal(t, "true", envs["cleanup"]["STATE_isPost"])
+	assert.NotContains(t, envs["build"], "STATE_isPost")
+}
+
+// A post spec whose main spec never ran is skipped, even under always().
+func TestRunEntrypoint_PostSkippedWhenMainDidNotRun(t *testing.T) {
+	workDir := t.TempDir()
+
+	manifest := types.Manifest{
+		Steps: []types.ManifestStep{
+			{ID: "step-0", Name: "build", Command: "build", Group: "step-0"},
+			{ID: "step-1", Name: "checkout", Command: "checkout", Group: "step-1"},
+			{ID: "step-1-post", Name: "Post checkout", Command: "cleanup", Group: "step-1",
+				Stage: types.StagePost, If: "always()"},
+		},
+		Context: &types.EvalContext{GitHub: &model.GithubContext{}},
+	}
+	manifestPath := filepath.Join(workDir, "manifest.json")
+	data, err := json.Marshal(manifest)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(manifestPath, data, 0o644))
+
+	var ran []string
+	origRunner := runCommand
+	runCommand = func(cmd *exec.Cmd) error {
+		ran = append(ran, cmd.Args[len(cmd.Args)-1])
+		if len(ran) == 1 {
+			return &exec.ExitError{} // build fails, so checkout is skipped
+		}
+		return nil
+	}
+	defer func() { runCommand = origRunner }()
+
+	ok := runEntrypoint(manifestPath, workDir)
+	assert.False(t, ok)
+	assert.Equal(t, []string{"build"}, ran)
+
+	state, err := os.ReadFile(filepath.Join(workDir, "state.jsonl"))
+	require.NoError(t, err)
+	assert.Contains(t, string(state), `"event":"skip","step":2`)
+}

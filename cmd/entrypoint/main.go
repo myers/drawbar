@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/myers/drawbar/pkg/expressions"
+	"github.com/myers/drawbar/pkg/types"
 )
 
 const (
@@ -111,6 +112,10 @@ func runEntrypoint(manifestPath, workDir string) bool {
 	accumulatedEnv := make(map[string]string)
 	accumulatedPaths := []string{}
 	stepResults := make(map[string]StepResult)
+	// groupState holds what each step group saved via GITHUB_STATE, handed
+	// to its later specs as STATE_* (actions/checkout's post step reads
+	// STATE_isPost to know it is the cleanup and not a second checkout).
+	groupState := make(map[string]map[string]string)
 	overallSuccess := true
 	hadFailure := false
 
@@ -124,6 +129,18 @@ func runEntrypoint(manifestPath, workDir string) bool {
 				fmt.Fprintf(os.Stderr, "cache mirror fatal: %v\n", err)
 				os.Exit(1)
 			}
+		}
+
+		// A group's later specs (an action's post, a composite's later
+		// parts) run only if its first main spec ran.
+		if leaderSkipped(step, stepResults) {
+			writeState(stateFile, StateEvent{
+				Event: "skip",
+				Step:  i,
+				Name:  step.Name,
+				Time:  time.Now().UTC().Format(time.RFC3339),
+			})
+			continue
 		}
 
 		// Evaluate runtime if: condition.
@@ -195,6 +212,9 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		env["GITHUB_WORKSPACE"] = "/workspace"
 		env["FORGEJO_WORKSPACE"] = "/workspace"
 		env["RUNNER_TEMP"] = "/tmp"
+		for k, v := range groupState[step.Group] {
+			env["STATE_"+k] = v
+		}
 
 		// Execute the step.
 		// Apply per-step timeout if configured.
@@ -219,6 +239,15 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		// Accumulate state for next steps.
 		for k, v := range newEnv {
 			accumulatedEnv[k] = v
+		}
+		if step.Group != "" {
+			saved, _ := parseEnvFile(stateStepFile)
+			if len(saved) > 0 && groupState[step.Group] == nil {
+				groupState[step.Group] = make(map[string]string)
+			}
+			for k, v := range saved {
+				groupState[step.Group][k] = v
+			}
 		}
 		accumulatedPaths = append(accumulatedPaths, newPaths...)
 
@@ -280,6 +309,17 @@ func runEntrypoint(manifestPath, workDir string) bool {
 	}
 
 	return overallSuccess
+}
+
+// leaderSkipped reports whether step belongs to a group whose first main
+// spec (the one whose ID is the group's) did not run. Pre specs run before
+// the leader, so they never depend on it.
+func leaderSkipped(step StepDef, results map[string]StepResult) bool {
+	if step.Group == "" || step.ID == step.Group || step.Stage == types.StagePre {
+		return false
+	}
+	_, ran := results[step.Group]
+	return !ran
 }
 
 func buildStepEnv(base, accumulated, stepEnv map[string]string, extraPaths []string) map[string]string {

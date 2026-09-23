@@ -634,7 +634,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		// Build step specs — all steps are included, with raw if: expressions.
 		// Auto IDs use the workflow step index so composite-action expansions
 		// (one workflow step → many specs) don't shift later steps' IDs.
-		steps := make([]types.StepSpec, 0, len(parsed.Steps))
+		workflowSteps := make([]workflowStep, len(parsed.Steps))
 		for workflowIdx, step := range parsed.Steps {
 			stepID := step.ID
 			if stepID == "" {
@@ -646,6 +646,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			if step.If.Value != "" {
 				ifExpr = step.If.Value
 			}
+			workflowSteps[workflowIdx] = workflowStep{ID: stepID, If: ifExpr}
 
 			timeout := parseTimeoutMinutes(step.TimeoutMinutes)
 			continueOnError := strings.EqualFold(step.RawContinueOnError, "true")
@@ -659,16 +660,14 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 				if name == "" {
 					name = fmt.Sprintf("Run %s", truncate(step.Run, 40))
 				}
-				steps = append(steps, types.StepSpec{
-					ID:              stepID,
+				workflowSteps[workflowIdx].Specs = []types.StepSpec{{
 					Name:            name,
 					Shell:           step.Shell,
 					Script:          script,
 					Env:             env,
-					If:              ifExpr,
 					ContinueOnError: continueOnError,
 					TimeoutMinutes:  timeout,
-				})
+				}}
 			} else if step.Uses != "" {
 				// Generic action (node, docker, composite, go, sh).
 				ref, err := actions.ParseActionRef(step.Uses)
@@ -702,24 +701,16 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 				actionSpecs[i].Env = eval.InterpolateMap(actionSpecs[i].Env)
 			}
 
-			for j, as := range actionSpecs {
-					asID := stepID
-					if j > 0 {
-						asID = fmt.Sprintf("%s-%d", stepID, j)
-					}
-					asIf := ""
-					if j == 0 {
-						asIf = ifExpr
-					}
-					steps = append(steps, types.StepSpec{
-						ID:              asID,
+			for _, as := range actionSpecs {
+					workflowSteps[workflowIdx].Specs = append(workflowSteps[workflowIdx].Specs, types.StepSpec{
 						Name:            as.Name,
+						Stage:           as.Stage,
 						Shell:           as.Shell,
 						Script:          as.Script,
 						Args:            as.Args,
 						Env:             as.Env,
 						ActionDir:       meta.Dir,
-						If:              asIf,
+						If:              as.If,
 						ContinueOnError: continueOnError,
 						TimeoutMinutes:  timeout,
 					})
@@ -730,6 +721,10 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			}
 		}
 
+		// Pre specs run first and post specs last, and Gitea sees only the
+		// workflow's steps: reportSteps maps each spec to the Gitea step it
+		// reports against.
+		steps, reportSteps := orderStepPhases(workflowSteps)
 		if len(steps) == 0 {
 			slog.Warn("no executable steps", "task_id", task.GetId())
 			reportFailure(ctx, cfg.ServerClient, task, "No executable steps found")
@@ -737,7 +732,8 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		}
 
 		// Create reporter with secret masking.
-		rep := reporter.New(cfg.ServerClient, task.GetId(), len(steps), 1*time.Second)
+		rep := reporter.New(cfg.ServerClient, task.GetId(), len(workflowSteps), 1*time.Second)
+		rep.SetStepMap(reportSteps)
 		rep.SetSecrets(collectSecrets(task))
 		rep.RunDaemon(ctx)
 
