@@ -228,6 +228,11 @@ func (r *Reporter) FinishStep(manifestIdx int, result runnerv1.Result) {
 	step := r.state.Steps[stepIdx]
 	step.Result = result
 	step.StoppedAt = timestamppb.Now()
+	// A skipped step never started; without a start time the forge
+	// measures its duration from the zero time.
+	if step.StartedAt == nil {
+		step.StartedAt = step.StoppedAt
+	}
 }
 
 // mergeResult combines the results of two parts of one step: a failure in

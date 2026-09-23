@@ -649,3 +649,17 @@ func TestReporter_StepMap_FailureIsFinal(t *testing.T) {
 	steps := mc.getTaskCalls()[0].State.Steps
 	assert.Equal(t, runnerv1.Result_RESULT_FAILURE, steps[0].Result)
 }
+
+// A skipped step never starts; it still needs a start time, or the forge
+// computes its duration from the zero time.
+func TestReporter_SkippedStepGetsStartTime(t *testing.T) {
+	mc := newMockClient()
+	rep := New(mc, 1, 1, time.Hour)
+
+	rep.FinishStep(0, runnerv1.Result_RESULT_SKIPPED)
+
+	require.NoError(t, rep.Flush(context.Background()))
+	step := mc.getTaskCalls()[0].State.Steps[0]
+	require.NotNil(t, step.StartedAt)
+	assert.Equal(t, step.StoppedAt.AsTime(), step.StartedAt.AsTime())
+}
