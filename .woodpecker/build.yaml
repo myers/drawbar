@@ -65,6 +65,23 @@ steps:
               file: /certs
           - name: forgejo-registry-creds
 
+  - name: notify-flux
+    image: fj.monoloco.net/myers/woodpecker-notify-flux:v1.0.4
+    when:
+      - event: push
+        branch: main
+    backend_options:
+      kubernetes:
+        secrets:
+          - name: drawbar-flux-webhook
+            key: webhook_token
+            target:
+              env: WEBHOOK_TOKEN
+          - name: drawbar-flux-webhook
+            key: webhook_url
+            target:
+              env: WEBHOOK_URL
+
   - name: push-helm
     image: alpine/helm:3.17.3
     commands:
