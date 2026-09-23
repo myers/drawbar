@@ -632,99 +632,20 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		ectx := actions.NewExpandCtx(cfg.ActionCache, resolvedActionsURL, actionToken)
 
 		// Build step specs — all steps are included, with raw if: expressions.
-		// Auto IDs use the workflow step index so composite-action expansions
-		// (one workflow step → many specs) don't shift later steps' IDs.
-		workflowSteps := make([]workflowStep, len(parsed.Steps))
-		for workflowIdx, step := range parsed.Steps {
-			stepID := step.ID
-			if stepID == "" {
-				stepID = fmt.Sprintf("step-%d", workflowIdx)
-			}
-
-			// Capture the raw if: expression for runtime evaluation.
-			ifExpr := ""
-			if step.If.Value != "" {
-				ifExpr = step.If.Value
-			}
-			workflowSteps[workflowIdx] = workflowStep{ID: stepID, If: ifExpr}
-
-			timeout := parseTimeoutMinutes(step.TimeoutMinutes)
-			continueOnError := strings.EqualFold(step.RawContinueOnError, "true")
-
-			if step.Run != "" {
-				// run: step — interpolate expressions in script and env.
-				script := eval.Interpolate(step.Run)
-				env := eval.InterpolateMap(step.GetEnv())
-
-				name := step.Name
-				if name == "" {
-					name = fmt.Sprintf("Run %s", truncate(step.Run, 40))
-				}
-				workflowSteps[workflowIdx].Specs = []types.StepSpec{{
-					Name:            name,
-					Shell:           step.Shell,
-					Script:          script,
-					Env:             env,
-					ContinueOnError: continueOnError,
-					TimeoutMinutes:  timeout,
-				}}
-			} else if step.Uses != "" {
-				// Generic action (node, docker, composite, go, sh).
-				ref, err := actions.ParseActionRef(step.Uses)
-				if err != nil {
-					slog.Warn("unsupported action reference", "uses", step.Uses, "error", err)
-					continue
-				}
-
-				meta, err := cfg.ActionCache.LoadAction(ref, resolvedActionsURL, actionToken)
-				if err != nil {
-					slog.Error("failed to load action", "action", ref.String(), "error", err)
-					reportFailure(ctx, cfg.ServerClient, task, fmt.Sprintf("Failed to load action %s: %v", ref.String(), err))
-					return
-				}
-
-				// Interpolate with: and env: values — action input defaults
-				// (e.g., actions/checkout's token: ${{ github.token }}) contain
-				// expressions that must be resolved before execution.
-				interpolatedWith := eval.InterpolateMap(step.With)
-				interpolatedEnv := eval.InterpolateMap(step.GetEnv())
-				actionSpecs, err := meta.ToStepSpecs(interpolatedWith, interpolatedEnv, ectx)
-				if err != nil {
-					slog.Error("failed to build action steps", "action", ref.String(), "error", err)
-					reportFailure(ctx, cfg.ServerClient, task, fmt.Sprintf("Failed to build action %s: %v", ref.String(), err))
-					return
-				}
-
-				// Interpolate action input defaults (from action.yml) that may
-				// contain expressions like ${{ github.token }}.
-				for i := range actionSpecs {
-					actionSpecs[i].Env = eval.InterpolateMap(actionSpecs[i].Env)
-				}
-
-				for _, as := range actionSpecs {
-					workflowSteps[workflowIdx].Specs = append(workflowSteps[workflowIdx].Specs, types.StepSpec{
-						Name:            as.Name,
-						Stage:           as.Stage,
-						Shell:           as.Shell,
-						Script:          as.Script,
-						Args:            as.Args,
-						Env:             as.Env,
-						ActionDir:       meta.Dir,
-						If:              as.If,
-						ContinueOnError: continueOnError,
-						TimeoutMinutes:  timeout,
-					})
-				}
-				actionsToClone = append(actionsToClone, meta)
-				actionsToClone = append(actionsToClone, ectx.Nested...)
-				ectx.Nested = nil // reset for next action
-			}
+		load := func(ref *actions.ActionRef) (*actions.ActionMeta, error) {
+			return cfg.ActionCache.LoadAction(ref, resolvedActionsURL, actionToken)
 		}
+		workflowSteps, fetched, err := expandWorkflowSteps(parsed.Steps, eval, load, ectx)
+		if err != nil {
+			slog.Error("failed to expand steps", "task_id", task.GetId(), "error", err)
+			reportFailure(ctx, cfg.ServerClient, task, "Failed "+err.Error())
+			return
+		}
+		actionsToClone = append(actionsToClone, fetched...)
 
-		// Pre specs run first and post specs last, and Gitea sees only the
-		// workflow's steps: reportSteps maps each spec to the Gitea step it
-		// reports against.
-		steps, reportSteps := orderStepPhases(workflowSteps)
+		// Pre specs run first and post specs last, and each spec carries the
+		// Gitea step it reports against: Gitea sees only the workflow's steps.
+		steps := orderStepPhases(workflowSteps)
 		if len(steps) == 0 {
 			slog.Warn("no executable steps", "task_id", task.GetId())
 			reportFailure(ctx, cfg.ServerClient, task, "No executable steps found")
@@ -733,7 +654,6 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 
 		// Create reporter with secret masking.
 		rep := reporter.New(cfg.ServerClient, task.GetId(), len(workflowSteps), 1*time.Second)
-		rep.SetStepMap(reportSteps)
 		rep.SetSecrets(collectSecrets(task))
 		rep.RunDaemon(ctx)
 

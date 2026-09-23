@@ -38,14 +38,9 @@ type Reporter struct {
 	currentStep int
 	masker      *logMasker
 
-	// stepMap maps a manifest step index (what StartStep and FinishStep
-	// receive) to the forge step it reports against; -1 means none, so the
-	// output lands in the job log. nil means the identity. lastPart[i] is
-	// true for the last manifest step of its forge step; pending holds the
-	// merged result of the parts seen so far.
-	stepMap  []int
-	lastPart []bool
-	pending  map[int]runnerv1.Result
+	// pending holds the merged result of a step's parts reported so far,
+	// for steps that run as several specs (a composite action's parts).
+	pending map[int]runnerv1.Result
 }
 
 // logMasker replaces secret values with *** in log output.
@@ -96,6 +91,7 @@ func New(client Client, taskID int64, numSteps int, interval time.Duration) *Rep
 		taskID:      taskID,
 		interval:    interval,
 		currentStep: -1,
+		pending:     make(map[int]runnerv1.Result),
 		state: &runnerv1.TaskState{
 			Id:    taskID,
 			Steps: steps,
@@ -147,48 +143,14 @@ func (r *Reporter) AddLog(content string) {
 	}
 }
 
-// SetStepMap sets which forge step each manifest step reports against, when
-// they differ: an action's pre and post specs report against none (-1), and
-// several specs of one expanded workflow step report against the same one.
-// A forge step then starts with its first spec and gets its result from its
-// last, or from the first failure.
-func (r *Reporter) SetStepMap(stepMap []int) {
+// StartStep marks a step as running. A step run as several parts starts
+// with its first. An index outside the step list (-1 for an action's pre and
+// post specs) routes the logs that follow to the job instead of a step.
+func (r *Reporter) StartStep(stepIdx int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.stepMap = stepMap
-	r.lastPart = make([]bool, len(stepMap))
-	seen := make(map[int]bool)
-	for i := len(stepMap) - 1; i >= 0; i-- {
-		if stepMap[i] >= 0 && !seen[stepMap[i]] {
-			seen[stepMap[i]] = true
-			r.lastPart[i] = true
-		}
-	}
-	r.pending = make(map[int]runnerv1.Result)
-}
-
-// forgeStep translates a manifest step index into a forge step index, and
-// reports whether it is the last manifest step of that forge step. It
-// returns -1 for a step that reports against none.
-func (r *Reporter) forgeStep(manifestIdx int) (int, bool) {
-	if r.stepMap == nil {
-		return manifestIdx, true
-	}
-	if manifestIdx < 0 || manifestIdx >= len(r.stepMap) {
-		return -1, false
-	}
-	return r.stepMap[manifestIdx], r.lastPart[manifestIdx]
-}
-
-// StartStep marks a step as running.
-func (r *Reporter) StartStep(manifestIdx int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	stepIdx, _ := r.forgeStep(manifestIdx)
 	if stepIdx < 0 || stepIdx >= len(r.state.Steps) {
-		// Pre and post output belongs to the job, not the last step.
 		r.currentStep = -1
 		return
 	}
@@ -205,24 +167,31 @@ func (r *Reporter) StartStep(manifestIdx int) {
 	}
 }
 
-// FinishStep marks a step as completed with a result.
-func (r *Reporter) FinishStep(manifestIdx int, result runnerv1.Result) {
+// FinishStep finishes a step with the result of its last part, merged with
+// any earlier parts.
+func (r *Reporter) FinishStep(stepIdx int, result runnerv1.Result) {
+	r.finishStep(stepIdx, result, true)
+}
+
+// FinishStepPart records the result of a part of a step that isn't its last.
+// The step stays running unless the part failed: a failure is final, and the
+// entrypoint may stop before the step's last part reports.
+func (r *Reporter) FinishStepPart(stepIdx int, result runnerv1.Result) {
+	r.finishStep(stepIdx, result, false)
+}
+
+func (r *Reporter) finishStep(stepIdx int, result runnerv1.Result, last bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	stepIdx, last := r.forgeStep(manifestIdx)
 	if stepIdx < 0 || stepIdx >= len(r.state.Steps) {
 		return
 	}
 
-	if r.pending != nil {
-		result = mergeResult(r.pending[stepIdx], result)
-		r.pending[stepIdx] = result
-		// A failure is final, and the entrypoint may stop before the
-		// step's last part reports.
-		if !last && result != runnerv1.Result_RESULT_FAILURE {
-			return
-		}
+	result = mergeResult(r.pending[stepIdx], result)
+	r.pending[stepIdx] = result
+	if !last && result != runnerv1.Result_RESULT_FAILURE {
+		return
 	}
 
 	step := r.state.Steps[stepIdx]

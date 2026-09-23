@@ -354,6 +354,35 @@ func TestRouteStateEvent_End_Failure(t *testing.T) {
 	routeStateEvent(types.StateEvent{Event: "end", Step: 0, Name: "Build", ExitCode: 1}, rep)
 }
 
+// Events carry the forge step they report against, so the manifest index
+// (Step) doesn't matter: here a post spec at manifest index 3 reports against
+// no step, and a composite's first part doesn't finish its step.
+func TestRouteStateEvent_UsesReportIndex(t *testing.T) {
+	mc := &trackingClient{}
+	rep := reporter.New(mc, 1, 2, time.Hour)
+	idx := func(i int) *int { return &i }
+
+	routeStateEvent(types.StateEvent{Event: "start", Step: 0, Report: idx(1), Partial: true}, rep)
+	routeStateEvent(types.StateEvent{Event: "end", Step: 0, Report: idx(1), Partial: true}, rep)
+	routeStateEvent(types.StateEvent{Event: "start", Step: 3, Report: idx(-1)}, rep)
+	routeStateEvent(types.StateEvent{Event: "end", Step: 3, Report: idx(-1)}, rep)
+	require.NoError(t, rep.Flush(context.Background()))
+
+	mc.mu.Lock()
+	steps := mc.taskCalls[len(mc.taskCalls)-1].State.Steps
+	mc.mu.Unlock()
+	assert.Nil(t, steps[0].StartedAt, "manifest index 0 is not forge step 0")
+	assert.NotNil(t, steps[1].StartedAt)
+	assert.Equal(t, runnerv1.Result_RESULT_UNSPECIFIED, steps[1].Result, "a partial end doesn't finish the step")
+
+	routeStateEvent(types.StateEvent{Event: "end", Step: 1, Report: idx(1)}, rep)
+	require.NoError(t, rep.Flush(context.Background()))
+	mc.mu.Lock()
+	steps = mc.taskCalls[len(mc.taskCalls)-1].State.Steps
+	mc.mu.Unlock()
+	assert.Equal(t, runnerv1.Result_RESULT_SUCCESS, steps[1].Result)
+}
+
 // --- streamLogs ---
 
 func TestStreamLogs(t *testing.T) {
@@ -404,10 +433,10 @@ func (c *trackingClient) UpdateLog(_ context.Context, req *connect.Request[runne
 	return connect.NewResponse(&runnerv1.UpdateLogResponse{AckIndex: ack}), nil
 }
 
-func (c *trackingClient) UpdateTask(_ context.Context, _ *connect.Request[runnerv1.UpdateTaskRequest]) (*connect.Response[runnerv1.UpdateTaskResponse], error) {
+func (c *trackingClient) UpdateTask(_ context.Context, req *connect.Request[runnerv1.UpdateTaskRequest]) (*connect.Response[runnerv1.UpdateTaskResponse], error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.taskCalls = append(c.taskCalls, nil)
+	c.taskCalls = append(c.taskCalls, req.Msg)
 	return connect.NewResponse(&runnerv1.UpdateTaskResponse{}), nil
 }
 

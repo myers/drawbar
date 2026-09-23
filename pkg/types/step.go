@@ -20,6 +20,8 @@ type StepSpec struct {
 	ID              string
 	Stage           string // StageMain, StagePre or StagePost
 	Group           string // ID of the workflow step this spec came from; set by the controller
+	Report          *int   // forge step this spec reports against; see ManifestStep.Report
+	Partial         bool   // more specs of the same forge step follow; see ManifestStep.Partial
 	Name            string
 	Shell           string // "sh", "bash", "python"
 	Script          string
@@ -99,6 +101,15 @@ type ManifestStep struct {
 	// env vars, and skips a post spec whose main spec (ID == Group) never ran.
 	Stage string `json:"stage,omitempty"`
 	Group string `json:"group,omitempty"`
+	// Report is the index of the forge step (the workflow step, as Gitea
+	// numbers them) this spec reports against, or -1 for none: an action's
+	// pre and post output belongs to the job. The entrypoint copies it into
+	// every StateEvent, so the manifest's order can change without shifting
+	// what the forge shows. Nil means the manifest index.
+	Report *int `json:"report,omitempty"`
+	// Partial marks a spec that isn't the last one of its forge step (a
+	// composite action's parts): its end doesn't finish the step.
+	Partial bool `json:"partial,omitempty"`
 }
 
 // StateEvent is written to state.jsonl for the controller to track step lifecycle.
@@ -109,6 +120,9 @@ type StateEvent struct {
 	Name     string `json:"name,omitempty"`
 	ExitCode int    `json:"exit_code,omitempty"`
 	Time     string `json:"time"`
+	// Report and Partial are copied from the ManifestStep.
+	Report  *int `json:"report,omitempty"`
+	Partial bool `json:"partial,omitempty"`
 }
 
 // StepResult records the outcome of a step.

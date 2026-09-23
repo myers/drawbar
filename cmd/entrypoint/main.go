@@ -134,12 +134,7 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		// A group's later specs (an action's post, a composite's later
 		// parts) run only if its first main spec ran.
 		if leaderSkipped(step, stepResults) {
-			writeState(stateFile, StateEvent{
-				Event: "skip",
-				Step:  i,
-				Name:  step.Name,
-				Time:  time.Now().UTC().Format(time.RFC3339),
-			})
+			writeState(stateFile, stepEvent("skip", i, step, 0))
 			continue
 		}
 
@@ -151,12 +146,7 @@ func runEntrypoint(manifestPath, workDir string) bool {
 				shouldRun = false
 			}
 			if !shouldRun {
-				writeState(stateFile, StateEvent{
-					Event: "skip",
-					Step:  i,
-					Name:  step.Name,
-					Time:  time.Now().UTC().Format(time.RFC3339),
-				})
+				writeState(stateFile, stepEvent("skip", i, step, 0))
 				fmt.Fprintf(os.Stderr, "Step %d (%s) skipped (condition: %s)\n", i, step.Name, step.If)
 				continue
 			}
@@ -165,22 +155,12 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		// If a previous step failed and this step has no condition,
 		// the default implicit condition is success() — skip it.
 		if hadFailure && step.If == "" {
-			writeState(stateFile, StateEvent{
-				Event: "skip",
-				Step:  i,
-				Name:  step.Name,
-				Time:  time.Now().UTC().Format(time.RFC3339),
-			})
+			writeState(stateFile, stepEvent("skip", i, step, 0))
 			continue
 		}
 
 		// Write step start event.
-		writeState(stateFile, StateEvent{
-			Event: "start",
-			Step:  i,
-			Name:  step.Name,
-			Time:  time.Now().UTC().Format(time.RFC3339),
-		})
+		writeState(stateFile, stepEvent("start", i, step, 0))
 
 		// Set up per-step files.
 		outputFile := filepath.Join(workDir, fmt.Sprintf("output-%d", i))
@@ -274,13 +254,7 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		}
 
 		// Write step end event.
-		writeState(stateFile, StateEvent{
-			Event:    "end",
-			Step:     i,
-			Name:     step.Name,
-			ExitCode: exitCode,
-			Time:     time.Now().UTC().Format(time.RFC3339),
-		})
+		writeState(stateFile, stepEvent("end", i, step, exitCode))
 
 		if exitCode != 0 {
 			if step.ContinueOnError {
@@ -309,6 +283,20 @@ func runEntrypoint(manifestPath, workDir string) bool {
 	}
 
 	return overallSuccess
+}
+
+// stepEvent builds a state event for manifest step i, carrying the forge
+// step it reports against so the controller needn't know the manifest order.
+func stepEvent(kind string, i int, step StepDef, exitCode int) StateEvent {
+	return StateEvent{
+		Event:    kind,
+		Step:     i,
+		Name:     step.Name,
+		ExitCode: exitCode,
+		Time:     time.Now().UTC().Format(time.RFC3339),
+		Report:   step.Report,
+		Partial:  step.Partial,
+	}
 }
 
 // leaderSkipped reports whether step belongs to a group whose first main

@@ -279,22 +279,31 @@ func streamLogs(ctx context.Context, streamer LogStreamer, namespace, podName, c
 	}
 }
 
-// routeStateEvent dispatches a state event to the reporter.
+// routeStateEvent dispatches a state event to the reporter, against the
+// forge step the event names (its manifest index when it names none).
 func routeStateEvent(event types.StateEvent, rep *reporter.Reporter) {
+	stepIdx := event.Step
+	if event.Report != nil {
+		stepIdx = *event.Report
+	}
+	finish := rep.FinishStep
+	if event.Partial {
+		finish = rep.FinishStepPart
+	}
 	switch event.Event {
 	case "start":
-		rep.StartStep(event.Step)
-		slog.Info("step started", "step", event.Step, "name", event.Name)
+		rep.StartStep(stepIdx)
+		slog.Info("step started", "step", event.Step, "report", stepIdx, "name", event.Name)
 	case "end":
 		result := runnerv1.Result_RESULT_SUCCESS
 		if event.ExitCode != 0 {
 			result = runnerv1.Result_RESULT_FAILURE
 		}
-		rep.FinishStep(event.Step, result)
-		slog.Info("step completed", "step", event.Step, "name", event.Name, "exit_code", event.ExitCode)
+		finish(stepIdx, result)
+		slog.Info("step completed", "step", event.Step, "report", stepIdx, "name", event.Name, "exit_code", event.ExitCode)
 	case "skip":
-		rep.FinishStep(event.Step, runnerv1.Result_RESULT_SKIPPED)
-		slog.Info("step skipped (condition false)", "step", event.Step, "name", event.Name)
+		finish(stepIdx, runnerv1.Result_RESULT_SKIPPED)
+		slog.Info("step skipped (condition false)", "step", event.Step, "report", stepIdx, "name", event.Name)
 	}
 }
 

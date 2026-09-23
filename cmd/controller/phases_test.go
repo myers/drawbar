@@ -1,11 +1,28 @@
 package main
 
 import (
+	"fmt"
 	"testing"
 
+	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
+	"github.com/myers/drawbar/pkg/actions"
+	"github.com/myers/drawbar/pkg/expressions"
 	"github.com/myers/drawbar/pkg/types"
+	"github.com/myers/drawbar/pkg/workflow"
+	"github.com/nektos/act/pkg/exprparser"
+	"github.com/nektos/act/pkg/jobparser"
+	"github.com/nektos/act/pkg/model"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func reports(specs []types.StepSpec) []int {
+	var out []int
+	for _, s := range specs {
+		out = append(out, *s.Report)
+	}
+	return out
+}
 
 // zarn's shape: a run step, actions/checkout (main + post), another run
 // step, plus an action with pre and post and a two-part composite.
@@ -26,13 +43,15 @@ func TestOrderStepPhases_PreFirstPostLastReversed(t *testing.T) {
 		{ID: "step-5", Specs: []types.StepSpec{{Name: "test"}}},
 	}
 
-	ordered, report := orderStepPhases(steps)
+	ordered := orderStepPhases(steps)
 
 	var names, ids, groups []string
+	var partial []bool
 	for _, s := range ordered {
 		names = append(names, s.Name)
 		ids = append(ids, s.ID)
 		groups = append(groups, s.Group)
+		partial = append(partial, s.Partial)
 	}
 	assert.Equal(t, []string{
 		"Pre prep",
@@ -51,7 +70,9 @@ func TestOrderStepPhases_PreFirstPostLastReversed(t *testing.T) {
 	}, groups)
 	// Main specs report against their workflow step's index, so the empty
 	// step-4 still holds index 4; pre and post report against none.
-	assert.Equal(t, []int{-1, 0, 1, 2, 3, 3, 5, -1, -1}, report)
+	assert.Equal(t, []int{-1, 0, 1, 2, 3, 3, 5, -1, -1}, reports(ordered))
+	// Only "part a" has another part of its step after it.
+	assert.Equal(t, []bool{false, false, false, false, true, false, false, false, false}, partial)
 }
 
 func TestOrderStepPhases_Conditions(t *testing.T) {
@@ -68,7 +89,7 @@ func TestOrderStepPhases_Conditions(t *testing.T) {
 		}},
 	}
 
-	ordered, _ := orderStepPhases(steps)
+	ordered := orderStepPhases(steps)
 
 	byName := map[string]string{}
 	for _, s := range ordered {
@@ -82,4 +103,107 @@ func TestOrderStepPhases_Conditions(t *testing.T) {
 	assert.Equal(t, "success()", byName["Post a"])
 	assert.Equal(t, "always()", byName["Pre b"])
 	assert.Equal(t, "", byName["b"])
+}
+
+// fakeActions stands in for the action cache: a node action with pre and
+// post, a main-only node action, and a two-step composite.
+func fakeActions(ref *actions.ActionRef) (*actions.ActionMeta, error) {
+	runs := map[string]model.ActionRuns{
+		"test/prepost": {Using: model.ActionRunsUsingNode20, Pre: "pre.js", Main: "main.js", Post: "post.js", PostIf: "always()"},
+		"test/plain":   {Using: model.ActionRunsUsingNode20, Main: "main.js"},
+		"test/composite": {Using: model.ActionRunsUsingComposite, Steps: []model.Step{
+			{Name: "one", Run: "echo one"}, {Name: "two", Run: "echo two"},
+		}},
+	}
+	r, ok := runs[ref.Org+"/"+ref.Repo]
+	if !ok {
+		return nil, fmt.Errorf("no fake action %s", ref.String())
+	}
+	return &actions.ActionMeta{Ref: ref, Dir: ref.ActionDir(), Action: &model.Action{Runs: r}}, nil
+}
+
+// Gitea numbers a task's steps from jobparser's view of the job payload
+// (models/actions/task.go: one ActionTaskStep per workflowJob.Steps entry,
+// Index = position). drawbar must report every step under that same index,
+// whatever the step expands to, or Gitea shows one step's result under
+// another's name.
+func TestReportIndicesMatchGiteaSteps(t *testing.T) {
+	content := []byte(`
+name: fixture
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [a, b]
+    steps:
+      - uses: test/prepost@v1
+      - name: plain run
+        run: echo hi
+      - uses: test/composite@v1
+      - id: gated
+        if: ${{ false }}
+        run: echo never
+      - uses: ./local-action
+      - uses: docker://alpine:3
+      - uses: test/plain@v1
+        with:
+          x: y
+      - run: echo last
+  other:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo only
+`)
+	singles, err := jobparser.Parse(content)
+	require.NoError(t, err)
+	require.Len(t, singles, 3, "build x2 (matrix) + other")
+
+	eval := expressions.NewEvaluator(&exprparser.EvaluationEnvironment{Github: &model.GithubContext{}})
+	for _, sw := range singles {
+		payload, err := sw.Marshal()
+		require.NoError(t, err)
+		// Gitea's side: re-parse the payload, as ActionRunJob.ParseJob does.
+		reparsed, err := jobparser.Parse(payload)
+		require.NoError(t, err)
+		jobID, giteaJob := reparsed[0].Job()
+
+		t.Run(jobID, func(t *testing.T) {
+			parsed, err := workflow.ParseTask(&runnerv1.Task{WorkflowPayload: payload})
+			require.NoError(t, err)
+			require.Len(t, parsed.Steps, len(giteaJob.Steps), "drawbar and Gitea count steps alike")
+			for i := range giteaJob.Steps {
+				assert.Equal(t, giteaJob.Steps[i].String(), parsed.Steps[i].String(), "step %d", i)
+			}
+
+			ws, _, err := expandWorkflowSteps(parsed.Steps, eval, fakeActions, nil)
+			require.NoError(t, err)
+			ordered := orderStepPhases(ws)
+
+			// Every main spec reports under its own workflow step's index,
+			// and every step that runs anything is reported exactly once
+			// as finished (its last, non-Partial main spec).
+			finished := map[int]int{}
+			for _, s := range ordered {
+				require.NotNil(t, s.Report, "spec %q", s.Name)
+				if s.Stage != types.StageMain {
+					assert.Equal(t, -1, *s.Report, "pre/post spec %q", s.Name)
+					continue
+				}
+				require.GreaterOrEqual(t, *s.Report, 0)
+				require.Less(t, *s.Report, len(giteaJob.Steps))
+				assert.Equal(t, ws[*s.Report].ID, s.Group, "spec %q reports under its own step", s.Name)
+				if !s.Partial {
+					finished[*s.Report]++
+				}
+			}
+			for i, w := range ws {
+				if len(w.Specs) == 0 {
+					continue
+				}
+				assert.Equal(t, 1, finished[i], "step %d (%s) finishes once", i, giteaJob.Steps[i].String())
+			}
+		})
+	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -696,4 +697,44 @@ func TestRunEntrypoint_PostSkippedWhenMainDidNotRun(t *testing.T) {
 	state, err := os.ReadFile(filepath.Join(workDir, "state.jsonl"))
 	require.NoError(t, err)
 	assert.Contains(t, string(state), `"event":"skip","step":2`)
+}
+
+// Every state event carries its step's forge index and Partial flag.
+func TestRunEntrypoint_EventsCarryReport(t *testing.T) {
+	workDir := t.TempDir()
+	idx := func(i int) *int { return &i }
+
+	manifest := types.Manifest{
+		Steps: []types.ManifestStep{
+			{ID: "a", Name: "part a", Command: "a", Group: "a", Report: idx(2), Partial: true},
+			{ID: "a-1", Name: "part b", Command: "b", Group: "a", Report: idx(2)},
+			{ID: "a-post", Name: "Post a", Command: "c", Group: "a", Stage: types.StagePost, Report: idx(-1), If: "always()"},
+		},
+		Context: &types.EvalContext{GitHub: &model.GithubContext{}},
+	}
+	manifestPath := filepath.Join(workDir, "manifest.json")
+	data, err := json.Marshal(manifest)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(manifestPath, data, 0o644))
+
+	origRunner := runCommand
+	runCommand = func(cmd *exec.Cmd) error { return nil }
+	defer func() { runCommand = origRunner }()
+
+	require.True(t, runEntrypoint(manifestPath, workDir))
+
+	raw, err := os.ReadFile(filepath.Join(workDir, "state.jsonl"))
+	require.NoError(t, err)
+	var got []string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var ev StateEvent
+		require.NoError(t, json.Unmarshal([]byte(line), &ev))
+		require.NotNil(t, ev.Report, line)
+		got = append(got, fmt.Sprintf("%s %d->%d partial=%v", ev.Event, ev.Step, *ev.Report, ev.Partial))
+	}
+	assert.Equal(t, []string{
+		"start 0->2 partial=true", "end 0->2 partial=true",
+		"start 1->2 partial=false", "end 1->2 partial=false",
+		"start 2->-1 partial=false", "end 2->-1 partial=false",
+	}, got)
 }

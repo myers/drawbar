@@ -2,8 +2,13 @@ package main
 
 import (
 	"fmt"
+	"log/slog"
+	"strings"
 
+	"github.com/myers/drawbar/pkg/actions"
+	"github.com/myers/drawbar/pkg/expressions"
 	"github.com/myers/drawbar/pkg/types"
+	"github.com/nektos/act/pkg/model"
 )
 
 // workflowStep is one step of the workflow file after action expansion.
@@ -13,32 +18,123 @@ type workflowStep struct {
 	Specs []types.StepSpec
 }
 
-// orderStepPhases takes one workflowStep per workflow step, in workflow order
-// (a step that expanded to nothing still needs its entry, or later indices
-// shift), and flattens them into run order: every pre
-// spec, then every main spec, then every post spec with the workflow steps
-// reversed, as act does. It also returns, for each spec, the index of the
-// Gitea step it reports against. Gitea's step list is the workflow's steps
-// and nothing else (act_runner's reporter is the reference), so main specs
-// report against their workflow step's index, and pre and post specs get -1:
-// their output falls into Gitea's "Set up job" and "Complete job".
+// actionLoader loads a uses: action; the controller passes the action cache.
+type actionLoader func(ref *actions.ActionRef) (*actions.ActionMeta, error)
+
+// expandWorkflowSteps expands each workflow step into the specs that run it:
+// one for a run: step, one per stage (and per composite part) for a uses:
+// step. It returns exactly one workflowStep per workflow step, in order, even
+// for a step that expands to nothing, because a workflowStep's position is
+// the forge's step index. It also returns every action to fetch, nested ones
+// included.
+func expandWorkflowSteps(steps []*model.Step, eval *expressions.Evaluator, load actionLoader, ectx *actions.ExpandCtx) ([]workflowStep, []*actions.ActionMeta, error) {
+	var toFetch []*actions.ActionMeta
+	out := make([]workflowStep, len(steps))
+	for workflowIdx, step := range steps {
+		// Auto IDs use the workflow step index so composite-action
+		// expansions (one workflow step → many specs) don't shift later
+		// steps' IDs.
+		stepID := step.ID
+		if stepID == "" {
+			stepID = fmt.Sprintf("step-%d", workflowIdx)
+		}
+		// if: is passed through raw for runtime evaluation by the
+		// entrypoint (supports failure()/always()/steps.*).
+		out[workflowIdx] = workflowStep{ID: stepID, If: step.If.Value}
+
+		timeout := parseTimeoutMinutes(step.TimeoutMinutes)
+		continueOnError := strings.EqualFold(step.RawContinueOnError, "true")
+
+		if step.Run != "" {
+			// run: step — interpolate expressions in script and env.
+			name := step.Name
+			if name == "" {
+				name = fmt.Sprintf("Run %s", truncate(step.Run, 40))
+			}
+			out[workflowIdx].Specs = []types.StepSpec{{
+				Name:            name,
+				Shell:           step.Shell,
+				Script:          eval.Interpolate(step.Run),
+				Env:             eval.InterpolateMap(step.GetEnv()),
+				ContinueOnError: continueOnError,
+				TimeoutMinutes:  timeout,
+			}}
+			continue
+		}
+		if step.Uses == "" {
+			continue
+		}
+
+		// Generic action (node, docker, composite, go, sh).
+		ref, err := actions.ParseActionRef(step.Uses)
+		if err != nil {
+			slog.Warn("unsupported action reference", "uses", step.Uses, "error", err)
+			continue
+		}
+		meta, err := load(ref)
+		if err != nil {
+			return nil, nil, fmt.Errorf("loading action %s: %w", ref.String(), err)
+		}
+
+		// Interpolate with: and env: values — action input defaults
+		// (e.g., actions/checkout's token: ${{ github.token }}) contain
+		// expressions that must be resolved before execution.
+		actionSpecs, err := meta.ToStepSpecs(eval.InterpolateMap(step.With), eval.InterpolateMap(step.GetEnv()), ectx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("building action %s: %w", ref.String(), err)
+		}
+		for _, as := range actionSpecs {
+			out[workflowIdx].Specs = append(out[workflowIdx].Specs, types.StepSpec{
+				Name:   as.Name,
+				Stage:  as.Stage,
+				Shell:  as.Shell,
+				Script: as.Script,
+				Args:   as.Args,
+				// Action input defaults (from action.yml) may contain
+				// expressions like ${{ github.token }}.
+				Env:             eval.InterpolateMap(as.Env),
+				ActionDir:       meta.Dir,
+				If:              as.If,
+				ContinueOnError: continueOnError,
+				TimeoutMinutes:  timeout,
+			})
+		}
+		toFetch = append(toFetch, meta)
+		if ectx != nil {
+			toFetch = append(toFetch, ectx.Nested...)
+			ectx.Nested = nil // reset for next action
+		}
+	}
+	return out, toFetch, nil
+}
+
+// orderStepPhases takes one workflowStep per workflow step, in workflow order,
+// and flattens them into run order: every pre spec, then every main spec,
+// then every post spec with the workflow steps reversed, as act does.
+//
+// Gitea's step list is the workflow's steps and nothing else (act_runner's
+// reporter is the reference), so each spec is stamped with the forge step it
+// reports against: main specs get their workflow step's index, and pre and
+// post specs get -1, so their output falls into Gitea's "Set up job" and
+// "Complete job". Every main spec but a step's last is Partial.
 //
 // Each spec's Group is the workflow step's ID. The first main spec carries
 // that ID itself and the step's if:; the entrypoint skips the rest of the
 // group when it didn't run.
-func orderStepPhases(steps []workflowStep) ([]types.StepSpec, []int) {
+func orderStepPhases(steps []workflowStep) []types.StepSpec {
 	var pre, main, post []types.StepSpec
-	var mainReport []int
 	var postGroups [][]types.StepSpec
 
 	for idx, ws := range steps {
 		var nPre, nMain, nPost int
 		var groupPost []types.StepSpec
+		lastMain := -1
 		for _, spec := range ws.Specs {
 			spec.Group = ws.ID
 			switch spec.Stage {
 			case types.StagePre:
 				spec.ID = numberedID(ws.ID+"-pre", nPre)
+				spec.Report = reportIndex(-1)
 				if ws.If != "" {
 					spec.If = ws.If
 				}
@@ -46,18 +142,24 @@ func orderStepPhases(steps []workflowStep) ([]types.StepSpec, []int) {
 				pre = append(pre, spec)
 			case types.StagePost:
 				spec.ID = numberedID(ws.ID+"-post", nPost)
+				spec.Report = reportIndex(-1)
 				nPost++
 				groupPost = append(groupPost, spec)
 			default:
 				spec.ID = numberedID(ws.ID, nMain)
+				spec.Report = reportIndex(idx)
+				spec.Partial = true
 				spec.If = ""
 				if nMain == 0 {
 					spec.If = ws.If
 				}
 				nMain++
 				main = append(main, spec)
-				mainReport = append(mainReport, idx)
+				lastMain = len(main) - 1
 			}
+		}
+		if lastMain >= 0 {
+			main[lastMain].Partial = false
 		}
 		postGroups = append(postGroups, groupPost)
 	}
@@ -69,17 +171,10 @@ func orderStepPhases(steps []workflowStep) ([]types.StepSpec, []int) {
 	ordered = append(ordered, pre...)
 	ordered = append(ordered, main...)
 	ordered = append(ordered, post...)
-
-	report := make([]int, 0, len(ordered))
-	for range pre {
-		report = append(report, -1)
-	}
-	report = append(report, mainReport...)
-	for range post {
-		report = append(report, -1)
-	}
-	return ordered, report
+	return ordered
 }
+
+func reportIndex(i int) *int { return &i }
 
 // numberedID returns base for the first spec of a kind and base-<n> after.
 func numberedID(base string, n int) string {
