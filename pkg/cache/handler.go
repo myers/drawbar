@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -49,6 +48,10 @@ type Handler struct {
 
 	jobs        sync.Map // token -> *job
 	maxJobBytes atomic.Int64
+
+	minFreeBytes atomic.Int64
+	freeSpace    func(dir string) (int64, error) // statfsFree; replaced in tests
+	evictMu      sync.Mutex
 }
 
 // StartHandler creates and starts a cache server on the given port.
@@ -89,8 +92,10 @@ func StartHandler(dir string, outboundIP string, port uint16) (*Handler, error) 
 		db:         db,
 		storage:    storage,
 		outboundIP: outboundIP,
+		freeSpace:  statfsFree,
 	}
 	h.maxJobBytes.Store(DefaultMaxJobBytes)
+	h.minFreeBytes.Store(DefaultMinFreeBytes)
 
 	router := httprouter.New()
 	router.GET(jobPrefix+urlBase+"/cache", h.middleware(h.authed(h.find)))
@@ -196,7 +201,10 @@ func (h *Handler) reserve(w http.ResponseWriter, r *http.Request, _ httprouter.P
 		Version string `json:"version"`
 		Size    int64  `json:"cacheSize"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	// A reservation is a key, a version and a size; nothing legitimate
+	// comes near this.
+	body := http.MaxBytesReader(w, r.Body, maxReserveBody)
+	if err := json.NewDecoder(body).Decode(&req); err != nil {
 		h.responseJSON(w, r, 400, err)
 		return
 	}
@@ -208,6 +216,10 @@ func (h *Handler) reserve(w http.ResponseWriter, r *http.Request, _ httprouter.P
 	}
 	if j.nReserve.Add(1) > maxJobReservations {
 		h.responseJSON(w, r, 429, fmt.Errorf("cache %q: job reserved more than %d entries", req.Key, maxJobReservations))
+		return
+	}
+	if err := h.makeRoom(max(req.Size, 0)); err != nil {
+		h.responseJSON(w, r, spaceStatus(err), fmt.Errorf("cache %q: %w", req.Key, err))
 		return
 	}
 
@@ -258,7 +270,7 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, params httprout
 		return
 	}
 
-	start, _, err := parseContentRange(r.Header.Get("Content-Range"))
+	start, stop, err := parseContentRange(r.Header.Get("Content-Range"))
 	if err != nil {
 		h.responseJSON(w, r, 400, err)
 		return
@@ -267,16 +279,26 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, params httprout
 		h.responseJSON(w, r, 400, fmt.Errorf("cache %d: negative offset %d", id, start))
 		return
 	}
+	if err := h.makeRoom(max(stop-start+1, 0)); err != nil {
+		h.storage.Remove(uint64(cache.ID))
+		h.responseJSON(w, r, spaceStatus(err), fmt.Errorf("cache %d: %w", id, err))
+		return
+	}
 	// Charge the chunk against the job's budget as it streams in; one byte
-	// past the budget aborts the upload.
-	body := &budgetReader{r: r.Body, j: j, max: h.maxJobBytes.Load()}
+	// past the budget aborts the upload, and so does the volume dropping
+	// below its free-space floor.
+	body := &budgetReader{r: r.Body, j: j, max: h.maxJobBytes.Load(), h: h}
 	if err := h.storage.Write(uint64(cache.ID), start, body); err != nil {
-		if errors.Is(err, errOverBudget) {
+		switch {
+		case errors.Is(err, errOverBudget):
 			h.storage.Remove(uint64(cache.ID))
 			h.responseJSON(w, r, 413, fmt.Errorf("cache %d: %w", id, err))
-			return
+		case errors.Is(err, errNoSpace):
+			h.storage.Remove(uint64(cache.ID))
+			h.responseJSON(w, r, 507, fmt.Errorf("cache %d: %w", id, err))
+		default:
+			h.responseJSON(w, r, 500, err)
 		}
-		h.responseJSON(w, r, 500, err)
 		return
 	}
 	TouchCache(h.db, id)
@@ -366,20 +388,15 @@ func (h *Handler) authed(handler scopedHandle) httprouter.Handle {
 
 var errOverBudget = errors.New("job cache upload budget exceeded")
 
-// budgetReader charges every byte read against j.written and fails once the
-// total passes max.
-type budgetReader struct {
-	r   io.Reader
-	j   *job
-	max int64
-}
+// maxReserveBody caps the JSON body of a reservation.
+const maxReserveBody = 64 << 10
 
-func (b *budgetReader) Read(p []byte) (int, error) {
-	n, err := b.r.Read(p)
-	if n > 0 && b.j.written.Add(int64(n)) > b.max {
-		return n, errOverBudget
+// spaceStatus is the HTTP status for a makeRoom error.
+func spaceStatus(err error) int {
+	if errors.Is(err, errNoSpace) {
+		return http.StatusInsufficientStorage
 	}
-	return n, err
+	return http.StatusInternalServerError
 }
 
 func (h *Handler) middleware(handler httprouter.Handle) httprouter.Handle {

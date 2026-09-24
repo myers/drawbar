@@ -245,28 +245,38 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 	if err != nil {
 		return fmt.Errorf("building job resources: %w", err)
 	}
+	serviceResources, err := cfg.Runner.ServiceResources.Requirements()
+	if err != nil {
+		return fmt.Errorf("building service resources: %w", err)
+	}
 	if len(runnerResources.Limits) > 0 {
-		slog.Info("job pods capped", "cpu", cfg.Runner.JobResources.CPU, "memory", cfg.Runner.JobResources.Memory)
+		slog.Info("job pods capped", "cpu", cfg.Runner.JobResources.CPU, "memory", cfg.Runner.JobResources.Memory,
+			"ephemeral_storage", cfg.Runner.JobResources.EphemeralStorage)
+	}
+	if len(serviceResources.Limits) > 0 {
+		slog.Info("job services capped", "cpu", cfg.Runner.ServiceResources.CPU, "memory", cfg.Runner.ServiceResources.Memory,
+			"ephemeral_storage", cfg.Runner.ServiceResources.EphemeralStorage)
 	}
 
 	// Create task handler.
 	handler := makeTaskHandler(TaskHandlerConfig{
-		K8sClient:       deps.k8sClient,
-		ServerClient:    serverClient,
-		Labels:          deps.labels,
-		Namespace:       deps.namespace,
-		Timeout:         cfg.Runner.Timeout,
-		GitCloneURL:     cfg.Runner.GitCloneURL,
-		ActionsURL:      cfg.Runner.ActionsURL,
-		ControllerImage: cfg.Runner.ControllerImage,
-		CacheHandler:    cacheHandler,
-		JobSecrets:      cfg.Runner.JobSecrets,
-		ActionCache:     actionCache,
-		WatchConfig:     deps.watchCfg,
-		SnapshotManager: snapMgr,
-		ActiveJobs:      &activeJobs,
-		AptProxyURL:     cfg.Runner.AptProxyURL,
-		RunnerResources: runnerResources,
+		K8sClient:        deps.k8sClient,
+		ServerClient:     serverClient,
+		Labels:           deps.labels,
+		Namespace:        deps.namespace,
+		Timeout:          cfg.Runner.Timeout,
+		GitCloneURL:      cfg.Runner.GitCloneURL,
+		ActionsURL:       cfg.Runner.ActionsURL,
+		ControllerImage:  cfg.Runner.ControllerImage,
+		CacheHandler:     cacheHandler,
+		JobSecrets:       cfg.Runner.JobSecrets,
+		ActionCache:      actionCache,
+		WatchConfig:      deps.watchCfg,
+		SnapshotManager:  snapMgr,
+		ActiveJobs:       &activeJobs,
+		AptProxyURL:      cfg.Runner.AptProxyURL,
+		RunnerResources:  runnerResources,
+		ServiceResources: serviceResources,
 	})
 
 	// Create poller.
@@ -574,6 +584,7 @@ func startCacheServer(cfg config.CacheConfig) (*cache.Handler, error) {
 		return nil, err
 	}
 	h.SetMaxJobBytes(cfg.MaxJobBytes)
+	h.SetMinFreeBytes(cfg.MinFreeBytes)
 	return h, nil
 }
 
@@ -611,6 +622,8 @@ type TaskHandlerConfig struct {
 	ActiveJobs      *atomic.Int64               // shared counter for metrics endpoint
 	AptProxyURL     string                      // injected as http_proxy/HTTP_PROXY into job pods
 	RunnerResources corev1.ResourceRequirements // limits for each job's runner container
+	// ServiceResources caps each job's service sidecars.
+	ServiceResources corev1.ResourceRequirements
 }
 
 // makeTaskHandler returns a TaskHandler that executes workflow jobs as k8s Jobs.
@@ -812,22 +825,23 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		}
 
 		k8sJob, err := k8s.BuildJob(k8s.JobConfig{
-			TaskID:          task.GetId(),
-			RunID:           runID,
-			JobName:         parsed.JobID,
-			Namespace:       cfg.Namespace,
-			Image:           image,
-			ControllerImage: cfg.ControllerImage,
-			Steps:           steps,
-			BaseEnv:         baseEnv,
-			Services:        services,
-			Timeout:         timeoutSecs,
-			Actions:         actionFetches,
-			JobSecrets:      secretMounts,
-			EvalContext:     evalCtx,
-			SnapshotPVCName: snapshotPVCName,
-			SnapshotPaths:   snapshotPaths,
-			RunnerResources: cfg.RunnerResources,
+			TaskID:           task.GetId(),
+			RunID:            runID,
+			JobName:          parsed.JobID,
+			Namespace:        cfg.Namespace,
+			Image:            image,
+			ControllerImage:  cfg.ControllerImage,
+			Steps:            steps,
+			BaseEnv:          baseEnv,
+			Services:         services,
+			Timeout:          timeoutSecs,
+			Actions:          actionFetches,
+			JobSecrets:       secretMounts,
+			EvalContext:      evalCtx,
+			SnapshotPVCName:  snapshotPVCName,
+			SnapshotPaths:    snapshotPaths,
+			RunnerResources:  cfg.RunnerResources,
+			ServiceResources: cfg.ServiceResources,
 		})
 		if err != nil {
 			slog.Error("failed to build k8s job", "error", err)

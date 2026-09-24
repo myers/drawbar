@@ -184,6 +184,13 @@ func TouchCache(db *sql.DB, id int64) {
 	db.Exec(`UPDATE caches SET used_at = ? WHERE id = ?`, time.Now().Unix(), id) //nolint:errcheck
 }
 
+// OldestComplete returns the least recently used complete entry, or nil
+// when there is none.
+func OldestComplete(db *sql.DB) (*Cache, error) {
+	return queryOne(db,
+		`SELECT `+cacheCols+` FROM caches WHERE complete = 1 ORDER BY used_at ASC, id ASC LIMIT 1`)
+}
+
 // DeleteCache removes a cache entry by ID.
 func DeleteCache(db *sql.DB, id int64) error {
 	_, err := db.Exec(`DELETE FROM caches WHERE id = ?`, id)

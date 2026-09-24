@@ -1,0 +1,25 @@
+{{- if .Values.storageQuota.enabled }}
+{{- $class := .Values.storageQuota.storageClass | default .Values.snapshot.storageClass }}
+{{- if not $class }}
+{{- fail "storageQuota.enabled needs storageQuota.storageClass or snapshot.storageClass" }}
+{{- end }}
+{{- if not (or .Values.storageQuota.requestsStorage .Values.storageQuota.persistentVolumeClaims) }}
+{{- fail "storageQuota.enabled needs requestsStorage or persistentVolumeClaims" }}
+{{- end }}
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ include "drawbar.fullname" . }}-storage
+  namespace: {{ include "drawbar.jobNamespace" . }}
+  labels:
+    app.kubernetes.io/name: drawbar
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  hard:
+    {{- with .Values.storageQuota.requestsStorage }}
+    {{ $class }}.storageclass.storage.k8s.io/requests.storage: {{ . | quote }}
+    {{- end }}
+    {{- with .Values.storageQuota.persistentVolumeClaims }}
+    {{ $class }}.storageclass.storage.k8s.io/persistentvolumeclaims: {{ . | quote }}
+    {{- end }}
+{{- end }}

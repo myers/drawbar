@@ -6,6 +6,7 @@ import (
 	"github.com/myers/drawbar/pkg/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/utils/ptr"
@@ -526,8 +527,99 @@ func TestBuildJob_RunnerResources(t *testing.T) {
 	assert.Equal(t, int64(10), cpu.Value(), "steps run in the runner container, so it carries the cap")
 
 	for _, c := range job.Spec.Template.Spec.InitContainers {
-		assert.Empty(t, c.Resources.Limits, "init container %s must not inherit the job cap", c.Name)
+		got := c.Resources.Limits[corev1.ResourceCPU]
+		assert.NotEqual(t, int64(10), got.Value(), "init container %s must not inherit the job cap", c.Name)
 	}
+}
+
+// Every container drawbar adds around the steps gets its own small cap, so
+// none of them is an uncapped hole beside the runner.
+func TestBuildJob_HelperContainersCapped(t *testing.T) {
+	job, err := BuildJob(JobConfig{
+		TaskID:          1,
+		Image:           "node:24-trixie",
+		ControllerImage: "drawbar:test",
+		Services:        []ServiceSpec{{Name: "db", Image: "postgres:17", Ports: []int32{5432}}},
+	})
+	require.NoError(t, err)
+
+	helpers := map[string]bool{}
+	for _, c := range job.Spec.Template.Spec.InitContainers {
+		if c.Name == "svc-db" {
+			continue
+		}
+		helpers[c.Name] = true
+		for _, r := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage} {
+			limit, ok := c.Resources.Limits[r]
+			assert.True(t, ok, "%s has no %s limit", c.Name, r)
+			req := c.Resources.Requests[r]
+			assert.True(t, req.Cmp(limit) <= 0, "%s: %s request above limit", c.Name, r)
+		}
+		mem := c.Resources.Limits[corev1.ResourceMemory]
+		assert.LessOrEqual(t, mem.Value(), int64(512)<<20, "%s is a helper, its cap stays small", c.Name)
+	}
+	assert.Equal(t, map[string]bool{"wait-for-services": true, "setup-shim": true, "state-agent": true}, helpers)
+}
+
+func TestBuildJob_ServiceResources(t *testing.T) {
+	svcRes := corev1.ResourceRequirements{Limits: corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("4"),
+		corev1.ResourceMemory: resource.MustParse("8Gi"),
+	}}
+	job, err := BuildJob(JobConfig{
+		TaskID:           1,
+		Image:            "node:24-trixie",
+		ControllerImage:  "drawbar:test",
+		Services:         []ServiceSpec{{Name: "db", Image: "postgres:17"}, {Name: "cache", Image: "redis:8"}},
+		ServiceResources: svcRes,
+	})
+	require.NoError(t, err)
+
+	n := 0
+	for _, c := range job.Spec.Template.Spec.InitContainers {
+		if c.Name == "svc-db" || c.Name == "svc-cache" {
+			n++
+			assert.Equal(t, svcRes, c.Resources, "%s carries the service cap", c.Name)
+		}
+	}
+	assert.Equal(t, 2, n)
+}
+
+func TestBuildJob_EmptyDirSizeLimits(t *testing.T) {
+	sizeLimits := func(job *batchv1.Job) map[string]*resource.Quantity {
+		m := map[string]*resource.Quantity{}
+		for _, v := range job.Spec.Template.Spec.Volumes {
+			if v.EmptyDir != nil {
+				m[v.Name] = v.EmptyDir.SizeLimit
+			}
+		}
+		return m
+	}
+
+	job, err := BuildJob(JobConfig{
+		TaskID:          1,
+		Image:           "node:24-trixie",
+		ControllerImage: "drawbar:test",
+		RunnerResources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			corev1.ResourceEphemeralStorage: resource.MustParse("50Gi"),
+		}},
+	})
+	require.NoError(t, err)
+	limits := sizeLimits(job)
+	require.Len(t, limits, 3)
+	for name, q := range limits {
+		require.NotNil(t, q, "emptyDir %s has no sizeLimit", name)
+	}
+	assert.Equal(t, int64(50)<<30, limits["workspace"].Value(), "the workspace takes the runner's ephemeral-storage cap")
+
+	// Without a runner ephemeral-storage cap the workspace stays unbounded;
+	// shim and actions are drawbar's own and always capped.
+	job, err = BuildJob(JobConfig{TaskID: 1, Image: "node:24-trixie", ControllerImage: "drawbar:test"})
+	require.NoError(t, err)
+	limits = sizeLimits(job)
+	assert.Nil(t, limits["workspace"])
+	assert.NotNil(t, limits["shim"])
+	assert.NotNil(t, limits["actions"])
 }
 
 func TestBuildJob_NoRunnerResourcesByDefault(t *testing.T) {

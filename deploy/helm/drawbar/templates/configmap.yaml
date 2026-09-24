@@ -26,14 +26,17 @@ data:
       {{- if .Values.runner.actionsUrl }}
       actions_url: {{ .Values.runner.actionsUrl | quote }}
       {{- end }}
-      {{- with .Values.runner.jobResources }}
-      {{- if or .cpu .memory }}
-      job_resources:
-        {{- if .cpu }}
-        cpu: {{ .cpu | quote }}
+      {{- range $key, $res := dict "job_resources" .Values.runner.jobResources "service_resources" .Values.runner.serviceResources }}
+      {{- if and $res (or $res.cpu $res.memory $res.ephemeralStorage) }}
+      {{ $key }}:
+        {{- if $res.cpu }}
+        cpu: {{ $res.cpu | quote }}
         {{- end }}
-        {{- if .memory }}
-        memory: {{ .memory | quote }}
+        {{- if $res.memory }}
+        memory: {{ $res.memory | quote }}
+        {{- end }}
+        {{- if $res.ephemeralStorage }}
+        ephemeral_storage: {{ $res.ephemeralStorage | quote }}
         {{- end }}
       {{- end }}
       {{- end }}
@@ -46,6 +49,9 @@ data:
       dir: {{ .Values.cache.dir | quote }}
       port: {{ .Values.cache.port }}
       max_job_bytes: {{ .Values.cache.maxJobBytes | int64 }}
+      {{- if .Values.cache.minFreeBytes }}
+      min_free_bytes: {{ .Values.cache.minFreeBytes | int64 }}
+      {{- end }}
     {{- if .Values.snapshot.enabled }}
     snapshot:
       enabled: true

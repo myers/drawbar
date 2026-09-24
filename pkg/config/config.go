@@ -41,16 +41,28 @@ type RunnerConfig struct {
 	JobSecrets      []JobSecret   `yaml:"job_secrets"`
 	AptProxyURL     string        `yaml:"apt_proxy_url"` // injected as http_proxy into job pods
 	JobResources    JobResources  `yaml:"job_resources"`
+	// ServiceResources caps each `services:` sidecar of a job pod. Without
+	// it a workflow could run its load in a service container and step
+	// around job_resources.
+	ServiceResources JobResources `yaml:"service_resources"`
 }
 
-// JobResources caps the runner container of every job pod, where the
-// workflow's steps run. Empty fields mean no limit. Without a CPU limit a
-// build sees every host CPU (cargo, make -j$(nproc) and test runners size
-// themselves from the cgroup), which on a big shared host can drive it into
-// memory pressure. Only limits are set; k8s copies them into requests.
+// JobResources caps a container of every job pod: runner.job_resources the
+// runner container, where the workflow's steps run, and
+// runner.service_resources each service sidecar. Empty fields mean no limit.
+// Without a CPU limit a build sees every host CPU (cargo, make -j$(nproc)
+// and test runners size themselves from the cgroup), which on a big shared
+// host can drive it into memory pressure. Only limits are set; k8s copies
+// them into requests.
+//
+// EphemeralStorage caps the container's writable layer and logs; on the
+// runner it also becomes the sizeLimit of the /workspace emptyDir. Past
+// either, the kubelet evicts the pod instead of letting it fill the node's
+// disk and evict everything else.
 type JobResources struct {
-	CPU    string `yaml:"cpu"`    // e.g. "10" or "2500m"
-	Memory string `yaml:"memory"` // e.g. "48Gi"
+	CPU              string `yaml:"cpu"`               // e.g. "10" or "2500m"
+	Memory           string `yaml:"memory"`            // e.g. "48Gi"
+	EphemeralStorage string `yaml:"ephemeral_storage"` // e.g. "50Gi"
 }
 
 // Requirements converts the configured caps into the runner container's
@@ -63,16 +75,17 @@ func (r JobResources) Requirements() (corev1.ResourceRequirements, error) {
 	}{
 		{corev1.ResourceCPU, r.CPU},
 		{corev1.ResourceMemory, r.Memory},
+		{corev1.ResourceEphemeralStorage, r.EphemeralStorage},
 	} {
 		if f.value == "" {
 			continue
 		}
 		q, err := resource.ParseQuantity(f.value)
 		if err != nil {
-			return req, fmt.Errorf("parsing runner.job_resources.%s: %w", f.name, err)
+			return req, fmt.Errorf("parsing %s: %w", f.name, err)
 		}
 		if q.Sign() <= 0 {
-			return req, fmt.Errorf("runner.job_resources.%s must be > 0 (got %q)", f.name, f.value)
+			return req, fmt.Errorf("%s must be > 0 (got %q)", f.name, f.value)
 		}
 		if req.Limits == nil {
 			req.Limits = corev1.ResourceList{}
@@ -94,6 +107,11 @@ type CacheConfig struct {
 	Port        uint16 `yaml:"port"`          // cache proxy listen port, default: 9300
 	ServiceName string `yaml:"service_name"`  // k8s Service name for cache (set via CACHE_SERVICE_NAME)
 	MaxJobBytes int64  `yaml:"max_job_bytes"` // per-job artifact-cache upload budget in bytes, default: 10 GiB
+	// MinFreeBytes is the free space the artifact cache keeps on its volume
+	// for the SQLite DB and the action clones next to the blobs. Uploads
+	// evict least-recently-used entries to stay above it and are refused
+	// when they can't. Default: 1 GiB.
+	MinFreeBytes int64 `yaml:"min_free_bytes"`
 }
 
 // SnapshotConfig controls ZFS-backed workspace caching via VolumeSnapshot CRD.
@@ -129,10 +147,11 @@ func Default() *Config {
 			Timeout:      3 * time.Hour,
 		},
 		Cache: CacheConfig{
-			Enabled:     true,
-			Dir:         "/cache",
-			Port:        9300,
-			MaxJobBytes: 10 << 30,
+			Enabled:      true,
+			Dir:          "/cache",
+			Port:         9300,
+			MaxJobBytes:  10 << 30,
+			MinFreeBytes: 1 << 30,
 		},
 		Snapshot: SnapshotConfig{
 			Size:          "10Gi",
@@ -209,6 +228,9 @@ func Load(path string) (*Config, error) {
 	if cfg.Cache.MaxJobBytes == 0 {
 		cfg.Cache.MaxJobBytes = defaults.Cache.MaxJobBytes
 	}
+	if cfg.Cache.MinFreeBytes == 0 {
+		cfg.Cache.MinFreeBytes = defaults.Cache.MinFreeBytes
+	}
 
 	cfg.applyEnvOverrides()
 	return cfg, nil
@@ -245,7 +267,10 @@ func (c *Config) Validate() error {
 	}
 
 	if _, err := c.Runner.JobResources.Requirements(); err != nil {
-		return err
+		return fmt.Errorf("runner.job_resources: %w", err)
+	}
+	if _, err := c.Runner.ServiceResources.Requirements(); err != nil {
+		return fmt.Errorf("runner.service_resources: %w", err)
 	}
 
 	// Cache.
@@ -254,6 +279,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Cache.MaxJobBytes < 0 {
 		return fmt.Errorf("cache.max_job_bytes must not be negative, got %d", c.Cache.MaxJobBytes)
+	}
+	if c.Cache.MinFreeBytes < 0 {
+		return fmt.Errorf("cache.min_free_bytes must not be negative, got %d", c.Cache.MinFreeBytes)
 	}
 
 	// Snapshot.
@@ -325,6 +353,18 @@ func (c *Config) applyEnvOverrides() {
 	if v := os.Getenv("RUNNER_JOB_MEMORY"); v != "" {
 		c.Runner.JobResources.Memory = v
 	}
+	if v := os.Getenv("RUNNER_JOB_EPHEMERAL_STORAGE"); v != "" {
+		c.Runner.JobResources.EphemeralStorage = v
+	}
+	if v := os.Getenv("RUNNER_SERVICE_CPU"); v != "" {
+		c.Runner.ServiceResources.CPU = v
+	}
+	if v := os.Getenv("RUNNER_SERVICE_MEMORY"); v != "" {
+		c.Runner.ServiceResources.Memory = v
+	}
+	if v := os.Getenv("RUNNER_SERVICE_EPHEMERAL_STORAGE"); v != "" {
+		c.Runner.ServiceResources.EphemeralStorage = v
+	}
 	if v := os.Getenv("RUNNER_SHUTDOWN_TIMEOUT"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
 			c.Runner.ShutdownTimeout = d
@@ -347,6 +387,11 @@ func (c *Config) applyEnvOverrides() {
 	if v := os.Getenv("CACHE_MAX_JOB_BYTES"); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 			c.Cache.MaxJobBytes = n
+		}
+	}
+	if v := os.Getenv("CACHE_MIN_FREE_BYTES"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			c.Cache.MinFreeBytes = n
 		}
 	}
 	// Snapshot config.

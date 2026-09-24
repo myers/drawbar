@@ -42,9 +42,22 @@ runner:
   # Caps on each job pod's runner container, where the steps run. Empty = no
   # limit. Without a CPU cap, cargo/make/test runners size themselves to every
   # host CPU, which can push a shared node into memory pressure.
+  # ephemeralStorage caps the container's writable layer and logs and is also
+  # the sizeLimit of the /workspace emptyDir; past it the kubelet evicts the
+  # job instead of letting it fill the node's disk.
   jobResources:
-    cpu: ""      # e.g. "10"
-    memory: ""   # e.g. "48Gi"
+    cpu: ""               # e.g. "10"
+    memory: ""            # e.g. "48Gi"
+    ephemeralStorage: ""  # e.g. "50Gi"
+
+  # The same caps for each `services:` sidecar of a job pod. Uncapped, a
+  # workflow can run its load in a service and step around jobResources.
+  # drawbar's own helper containers (setup-shim, state-agent,
+  # wait-for-services) always carry small fixed caps.
+  serviceResources:
+    cpu: ""
+    memory: ""
+    ephemeralStorage: ""
 
   # K8s secrets to mount into job pods (e.g., BuildKit TLS certs)
   jobSecrets: []
@@ -65,6 +78,10 @@ cache:
   # Per-job artifact-cache upload budget in bytes (default 10 GiB). Each job
   # gets its own cache token; uploads past this total are refused.
   maxJobBytes: 10737418240
+  # Free space the artifact cache keeps on its volume for the SQLite DB and
+  # the action clones (default 1 GiB). Uploads evict least-recently-used
+  # entries to stay above it, and are refused (507) when they can't.
+  minFreeBytes: 1073741824
 
 snapshot:
   enabled: false
@@ -75,6 +92,19 @@ snapshot:
 
 log:
   level: info
+
+# A ResourceQuota on the PVCs of one StorageClass in the job namespace: a
+# backstop for workspace PVCs (snapshot.size each) that leak, e.g. when the
+# node dies mid-job. Only claims of that StorageClass count, so it does not
+# touch other workloads sharing the namespace unless they use the same
+# class. Past the quota a job runs without its snapshot cache rather than
+# failing. Size it for the cache PVC plus capacity x snapshot.size, with room
+# for a leaked claim or two.
+storageQuota:
+  enabled: false
+  storageClass: ""          # defaults to snapshot.storageClass
+  requestsStorage: ""       # e.g. "305Gi"
+  persistentVolumeClaims: ""  # e.g. "4"
 
 serviceAccount:
   create: true

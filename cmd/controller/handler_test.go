@@ -27,6 +27,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 )
@@ -602,6 +603,9 @@ jobs:
 		Namespace:    "test-ns",
 		Timeout:      5 * time.Minute,
 		WatchConfig:  defaultWatchConfig(),
+		ServiceResources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("8Gi"),
+		}},
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -619,6 +623,8 @@ jobs:
 		if strings.HasPrefix(c.Name, "svc-") {
 			hasService = true
 			assert.Equal(t, "postgres:16", c.Image)
+			mem := c.Resources.Limits[corev1.ResourceMemory]
+			assert.Equal(t, int64(8)<<30, mem.Value(), "the service carries the service cap")
 		}
 	}
 	assert.True(t, hasService, "should have a service init container")

@@ -391,3 +391,74 @@ func TestValidate_JobResources(t *testing.T) {
 		})
 	}
 }
+
+func TestJobResources_EphemeralStorage(t *testing.T) {
+	req, err := JobResources{EphemeralStorage: "50Gi"}.Requirements()
+	require.NoError(t, err)
+	eph := req.Limits[corev1.ResourceEphemeralStorage]
+	assert.Equal(t, int64(50)<<30, eph.Value())
+	assert.Len(t, req.Limits, 1)
+}
+
+func TestConfig_ServiceResourcesAndEphemeral_FromYAML(t *testing.T) {
+	tmp, err := os.CreateTemp("", "drawbar-cfg-*.yaml")
+	require.NoError(t, err)
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString(`
+server:
+  url: https://example
+runner:
+  labels: ["x:docker://alpine"]
+  job_resources:
+    ephemeral_storage: 50Gi
+  service_resources:
+    cpu: "4"
+    memory: 8Gi
+    ephemeral_storage: 10Gi
+cache:
+  min_free_bytes: 2147483648
+`)
+	require.NoError(t, err)
+	tmp.Close()
+
+	cfg, err := Load(tmp.Name())
+	require.NoError(t, err)
+	require.NoError(t, cfg.Validate())
+	assert.Equal(t, "50Gi", cfg.Runner.JobResources.EphemeralStorage)
+	assert.Equal(t, JobResources{CPU: "4", Memory: "8Gi", EphemeralStorage: "10Gi"}, cfg.Runner.ServiceResources)
+	assert.Equal(t, int64(2)<<30, cfg.Cache.MinFreeBytes)
+}
+
+func TestConfig_ServiceResourcesAndEphemeral_FromEnv(t *testing.T) {
+	t.Setenv("SERVER_URL", "https://example")
+	t.Setenv("RUNNER_JOB_EPHEMERAL_STORAGE", "50Gi")
+	t.Setenv("RUNNER_SERVICE_CPU", "4")
+	t.Setenv("RUNNER_SERVICE_MEMORY", "8Gi")
+	t.Setenv("RUNNER_SERVICE_EPHEMERAL_STORAGE", "10Gi")
+	t.Setenv("CACHE_MIN_FREE_BYTES", "2147483648")
+	cfg, err := Load("/nonexistent")
+	require.NoError(t, err)
+	assert.Equal(t, "50Gi", cfg.Runner.JobResources.EphemeralStorage)
+	assert.Equal(t, JobResources{CPU: "4", Memory: "8Gi", EphemeralStorage: "10Gi"}, cfg.Runner.ServiceResources)
+	assert.Equal(t, int64(2)<<30, cfg.Cache.MinFreeBytes)
+}
+
+func TestDefault_CacheMinFreeBytes(t *testing.T) {
+	assert.Equal(t, int64(1)<<30, Default().Cache.MinFreeBytes)
+}
+
+func TestValidate_ServiceResourcesAndMinFree(t *testing.T) {
+	cfg := validConfig()
+	cfg.Runner.ServiceResources = JobResources{Memory: "lots"}
+	err := cfg.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "runner.service_resources")
+
+	cfg = validConfig()
+	cfg.Runner.JobResources = JobResources{EphemeralStorage: "0"}
+	assert.Error(t, cfg.Validate())
+
+	cfg = validConfig()
+	cfg.Cache.MinFreeBytes = -1
+	assert.Error(t, cfg.Validate())
+}

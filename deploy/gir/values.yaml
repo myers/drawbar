@@ -50,15 +50,31 @@ runner:
   # 64-wide and hung gir in direct reclaim (2026-09-23 00:29 UTC panic,
   # ~/p/gir/2026-09-23-gir-panic-nixos.md). CPU matches woodpecker-jobs'
   # LimitRange; memory keeps a runaway build's OOM inside its own cgroup.
+  # ephemeralStorage bounds the runner's writable layer (apt, rustup, ~/.cargo)
+  # and, separately, the /workspace emptyDir; either past 50Gi gets the job
+  # evicted instead of filling nodefs until the kubelet evicts Gitea (#5).
+  # Big build outputs belong on the snapshot PVC (snapshot.size), which is
+  # not ephemeral storage.
   jobResources:
     cpu: "10"
     memory: 32Gi
+    ephemeralStorage: 50Gi
+  # Service sidecars (postgres, redis, buildkit...) get their own, smaller
+  # cap, so a workflow can't move its load into a service to escape the one
+  # above.
+  serviceResources:
+    cpu: "4"
+    memory: 8Gi
+    ephemeralStorage: 20Gi
 
 cache:
   enabled: true
   dir: /cache
   port: 9300
   existingClaim: drawbar-cache
+  # drawbar-cache is 5Gi and holds the DB and action clones as well as blobs;
+  # keep 1Gi of it free for those (the default, stated here).
+  minFreeBytes: 1073741824
 
 snapshot:
   enabled: true
@@ -69,6 +85,17 @@ snapshot:
 
 log:
   level: debug
+
+# zfs-nvme claims in gitea are drawbar's alone (Gitea and apt-cache use
+# hostPath): drawbar-cache (5Gi) plus one cache-<task> per running job
+# (snapshot.size, 100Gi) at capacity 2, plus room for one leaked by a crash
+# (cache-24 from the 2026-09-23 panic is still there). A leak past that makes
+# jobs run without their snapshot cache instead of eating rpool.
+storageQuota:
+  enabled: true
+  storageClass: zfs-nvme
+  requestsStorage: 305Gi
+  persistentVolumeClaims: "4"
 
 serviceAccount:
   create: true

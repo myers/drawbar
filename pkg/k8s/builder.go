@@ -12,6 +12,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 )
@@ -50,8 +51,49 @@ type JobConfig struct {
 	EvalContext     *types.EvalContext          // evaluation context for runtime if: conditions
 	SnapshotPVCName string                      // PVC for ZFS snapshot cache (empty = disabled)
 	SnapshotPaths   []string                    // paths to bind-mount from snapshot PVC into /workspace (e.g., "target", "node_modules")
-	RunnerResources corev1.ResourceRequirements // limits for the runner container (zero value = unbounded)
+	RunnerResources corev1.ResourceRequirements // limits for the runner container (zero value = unbounded); its ephemeral-storage limit also caps /workspace
+	// ServiceResources caps each service sidecar (zero value = unbounded).
+	ServiceResources corev1.ResourceRequirements
 }
+
+// Size caps for drawbar's own emptyDirs. /shim holds the entrypoint binary,
+// the manifest and the state stream; /actions the action trees setup-shim
+// fetches. Neither is the workflow's to fill.
+var (
+	shimSizeLimit    = resource.MustParse("1Gi")
+	actionsSizeLimit = resource.MustParse("4Gi")
+)
+
+// helperResources caps a container drawbar runs around the steps. They are
+// small, fixed and not configurable: the workload runs in the runner and the
+// services, which carry the configured caps. Requests are explicit so the
+// limits are not copied into them.
+func helperResources(cpu, memory, ephemeral string) corev1.ResourceRequirements {
+	return corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:              resource.MustParse("10m"),
+			corev1.ResourceMemory:           resource.MustParse("32Mi"),
+			corev1.ResourceEphemeralStorage: resource.MustParse("16Mi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:              resource.MustParse(cpu),
+			corev1.ResourceMemory:           resource.MustParse(memory),
+			corev1.ResourceEphemeralStorage: resource.MustParse(ephemeral),
+		},
+	}
+}
+
+var (
+	// setup-shim copies the entrypoint and streams action tarballs into
+	// /actions (an emptyDir, charged to its own sizeLimit).
+	setupShimResources = helperResources("1", "256Mi", "256Mi")
+	// state-agent tails /shim/state.jsonl to its stdout for the job's life,
+	// so its ephemeral cap is mostly its log.
+	stateAgentResources = helperResources("200m", "128Mi", "1Gi")
+	// wait-for-services probes ports with node, nc, bash or python from the
+	// job image.
+	waitForServicesResources = helperResources("500m", "512Mi", "256Mi")
+)
 
 // BuildJob creates a k8s Job with the single-container architecture.
 // Services run as native sidecars. A setup-shim init container injects the
@@ -104,10 +146,16 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 	// Volumes. Workspace and actions are always emptyDir; the actions emptyDir
 	// is populated at init time by the setup-shim subcommand fetching tarballs
 	// from the cache server.
+	// Past a sizeLimit the kubelet evicts the pod, before it can fill the
+	// node's disk and get other pods evicted instead.
+	workspace := &corev1.EmptyDirVolumeSource{}
+	if q, ok := cfg.RunnerResources.Limits[corev1.ResourceEphemeralStorage]; ok {
+		workspace.SizeLimit = &q
+	}
 	volumes := []corev1.Volume{
-		{Name: "workspace", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
-		{Name: "shim", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
-		{Name: "actions", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		{Name: "workspace", VolumeSource: corev1.VolumeSource{EmptyDir: workspace}},
+		{Name: "shim", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(shimSizeLimit)}}},
+		{Name: "actions", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(actionsSizeLimit)}}},
 	}
 
 	// ZFS snapshot cache PVC — bind-mount declared paths into /workspace.
@@ -150,6 +198,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 			Image:           svc.Image,
 			RestartPolicy:   ptr.To(corev1.ContainerRestartPolicyAlways),
 			SecurityContext: sc,
+			Resources:       cfg.ServiceResources,
 		}
 		for k, v := range svc.Env {
 			container.Env = append(container.Env, corev1.EnvVar{Name: k, Value: v})
@@ -174,6 +223,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 			Command:         []string{"/bin/sh", "-e", "-c"},
 			Args:            []string{waitScript},
 			SecurityContext: containerSecurity,
+			Resources:       waitForServicesResources,
 		})
 	}
 
@@ -207,6 +257,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		Command:         []string{"/bin/sh", "-c"},
 		Args:            []string{setupCmd},
 		SecurityContext: containerSecurity,
+		Resources:       setupShimResources,
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: "shim", MountPath: "/shim"},
 			{Name: "actions", MountPath: "/actions"},
@@ -230,6 +281,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		RestartPolicy:   ptr.To(corev1.ContainerRestartPolicyAlways),
 		Command:         []string{"/shim/entrypoint", "tail", "/shim/state.jsonl"},
 		SecurityContext: containerSecurity,
+		Resources:       stateAgentResources,
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: "shim", MountPath: "/shim"},
 		},
