@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 )
 
 func TestDefault(t *testing.T) {
@@ -307,4 +308,75 @@ func TestDefault_ShutdownTimeout_PicksMin(t *testing.T) {
 	got := computeShutdownTimeoutDefault(45*time.Second, 30*time.Second)
 	// min(45s, 10*30s) = 45s, clamped to [30s, 5m] = 45s.
 	assert.Equal(t, 45*time.Second, got)
+}
+
+func TestConfig_JobResources_FromYAML(t *testing.T) {
+	tmp, err := os.CreateTemp("", "drawbar-cfg-*.yaml")
+	require.NoError(t, err)
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString(`
+server:
+  url: https://example
+runner:
+  labels: ["x:docker://alpine"]
+  job_resources:
+    cpu: "10"
+    memory: 48Gi
+`)
+	require.NoError(t, err)
+	tmp.Close()
+
+	cfg, err := Load(tmp.Name())
+	require.NoError(t, err)
+	require.NoError(t, cfg.Validate())
+	assert.Equal(t, "10", cfg.Runner.JobResources.CPU)
+	assert.Equal(t, "48Gi", cfg.Runner.JobResources.Memory)
+}
+
+func TestConfig_JobResources_FromEnv(t *testing.T) {
+	t.Setenv("SERVER_URL", "https://example")
+	t.Setenv("RUNNER_JOB_CPU", "10")
+	t.Setenv("RUNNER_JOB_MEMORY", "48Gi")
+	cfg, err := Load("/nonexistent")
+	require.NoError(t, err)
+	assert.Equal(t, "10", cfg.Runner.JobResources.CPU)
+	assert.Equal(t, "48Gi", cfg.Runner.JobResources.Memory)
+}
+
+func TestDefault_JobResourcesUnset(t *testing.T) {
+	req, err := Default().Runner.JobResources.Requirements()
+	require.NoError(t, err)
+	assert.Empty(t, req.Limits, "no limits unless configured")
+	assert.Empty(t, req.Requests)
+}
+
+func TestJobResources_Requirements(t *testing.T) {
+	req, err := JobResources{CPU: "10", Memory: "48Gi"}.Requirements()
+	require.NoError(t, err)
+	cpu := req.Limits[corev1.ResourceCPU]
+	mem := req.Limits[corev1.ResourceMemory]
+	assert.Equal(t, int64(10), cpu.Value())
+	assert.Equal(t, int64(48)<<30, mem.Value())
+	assert.Empty(t, req.Requests, "requests are left to k8s, which copies the limits")
+
+	req, err = JobResources{CPU: "10"}.Requirements()
+	require.NoError(t, err)
+	assert.Len(t, req.Limits, 1, "an unset memory limit stays unset")
+}
+
+func TestValidate_JobResources(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		res  JobResources
+	}{
+		{"unparseable cpu", JobResources{CPU: "ten"}},
+		{"zero cpu", JobResources{CPU: "0"}},
+		{"negative memory", JobResources{Memory: "-1Gi"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.Runner.JobResources = tc.res
+			assert.Error(t, cfg.Validate())
+		})
+	}
 }

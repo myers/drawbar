@@ -240,6 +240,15 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 	// Shared counter for active jobs (exposed via /metrics/active-jobs for KEDA).
 	var activeJobs atomic.Int64
 
+	// Validated at startup, so this cannot fail here.
+	runnerResources, err := cfg.Runner.JobResources.Requirements()
+	if err != nil {
+		return fmt.Errorf("building job resources: %w", err)
+	}
+	if len(runnerResources.Limits) > 0 {
+		slog.Info("job pods capped", "cpu", cfg.Runner.JobResources.CPU, "memory", cfg.Runner.JobResources.Memory)
+	}
+
 	// Create task handler.
 	handler := makeTaskHandler(TaskHandlerConfig{
 		K8sClient:       deps.k8sClient,
@@ -258,6 +267,7 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 		SnapshotManager: snapMgr,
 		ActiveJobs:      &activeJobs,
 		AptProxyURL:     cfg.Runner.AptProxyURL,
+		RunnerResources: runnerResources,
 	})
 
 	// Create poller.
@@ -577,10 +587,11 @@ type TaskHandlerConfig struct {
 	CacheHandler    *cache.Handler
 	JobSecrets      []config.JobSecret
 	ActionCache     *actions.ActionCache
-	WatchConfig     k8s.WatchConfig   // optional; zero value uses defaults
-	SnapshotManager *snapshot.Manager // optional; nil = no ZFS snapshot cache
-	ActiveJobs      *atomic.Int64     // shared counter for metrics endpoint
-	AptProxyURL     string            // injected as http_proxy/HTTP_PROXY into job pods
+	WatchConfig     k8s.WatchConfig             // optional; zero value uses defaults
+	SnapshotManager *snapshot.Manager           // optional; nil = no ZFS snapshot cache
+	ActiveJobs      *atomic.Int64               // shared counter for metrics endpoint
+	AptProxyURL     string                      // injected as http_proxy/HTTP_PROXY into job pods
+	RunnerResources corev1.ResourceRequirements // limits for each job's runner container
 }
 
 // makeTaskHandler returns a TaskHandler that executes workflow jobs as k8s Jobs.
@@ -784,6 +795,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			EvalContext:     evalCtx,
 			SnapshotPVCName: snapshotPVCName,
 			SnapshotPaths:   snapshotPaths,
+			RunnerResources: cfg.RunnerResources,
 		})
 		if err != nil {
 			slog.Error("failed to build k8s job", "error", err)

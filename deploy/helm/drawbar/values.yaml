@@ -20,6 +20,13 @@ runner:
   gitCloneUrl: ""  # defaults to server.url
   jobNamespace: ""  # defaults to release namespace
 
+  # Caps on each job pod's runner container, where the steps run. Empty = no
+  # limit. Without a CPU cap, cargo/make/test runners size themselves to every
+  # host CPU, which can push a shared node into memory pressure.
+  jobResources:
+    cpu: ""      # e.g. "10"
+    memory: ""   # e.g. "48Gi"
+
   # K8s secrets to mount into job pods (e.g., BuildKit TLS certs)
   jobSecrets: []
   # - name: buildkit-client-certs

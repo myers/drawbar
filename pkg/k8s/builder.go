@@ -44,12 +44,13 @@ type JobConfig struct {
 	Steps           []types.StepSpec
 	BaseEnv         map[string]string // env vars injected into all steps
 	Services        []ServiceSpec
-	Timeout         int64               // ActiveDeadlineSeconds
-	Actions         []types.ActionFetch // actions for setup-shim to fetch into /actions/<Dir>/
-	JobSecrets      []JobSecretMount    // k8s Secrets to mount into job pods
-	EvalContext     *types.EvalContext  // evaluation context for runtime if: conditions
-	SnapshotPVCName string              // PVC for ZFS snapshot cache (empty = disabled)
-	SnapshotPaths   []string            // paths to bind-mount from snapshot PVC into /workspace (e.g., "target", "node_modules")
+	Timeout         int64                       // ActiveDeadlineSeconds
+	Actions         []types.ActionFetch         // actions for setup-shim to fetch into /actions/<Dir>/
+	JobSecrets      []JobSecretMount            // k8s Secrets to mount into job pods
+	EvalContext     *types.EvalContext          // evaluation context for runtime if: conditions
+	SnapshotPVCName string                      // PVC for ZFS snapshot cache (empty = disabled)
+	SnapshotPaths   []string                    // paths to bind-mount from snapshot PVC into /workspace (e.g., "target", "node_modules")
+	RunnerResources corev1.ResourceRequirements // limits for the runner container (zero value = unbounded)
 }
 
 // BuildJob creates a k8s Job with the single-container architecture.
@@ -280,6 +281,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		VolumeMounts:    runnerMounts,
 		EnvFrom:         envFrom,
 		SecurityContext: containerSecurity,
+		Resources:       cfg.RunnerResources,
 	}
 
 	job := &batchv1.Job{

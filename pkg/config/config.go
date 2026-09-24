@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 type Config struct {
@@ -38,6 +40,46 @@ type RunnerConfig struct {
 	ControllerImage string        `yaml:"controller_image"`
 	JobSecrets      []JobSecret   `yaml:"job_secrets"`
 	AptProxyURL     string        `yaml:"apt_proxy_url"` // injected as http_proxy into job pods
+	JobResources    JobResources  `yaml:"job_resources"`
+}
+
+// JobResources caps the runner container of every job pod, where the
+// workflow's steps run. Empty fields mean no limit. Without a CPU limit a
+// build sees every host CPU (cargo, make -j$(nproc) and test runners size
+// themselves from the cgroup), which on a big shared host can drive it into
+// memory pressure. Only limits are set; k8s copies them into requests.
+type JobResources struct {
+	CPU    string `yaml:"cpu"`    // e.g. "10" or "2500m"
+	Memory string `yaml:"memory"` // e.g. "48Gi"
+}
+
+// Requirements converts the configured caps into the runner container's
+// ResourceRequirements.
+func (r JobResources) Requirements() (corev1.ResourceRequirements, error) {
+	var req corev1.ResourceRequirements
+	for _, f := range []struct {
+		name  corev1.ResourceName
+		value string
+	}{
+		{corev1.ResourceCPU, r.CPU},
+		{corev1.ResourceMemory, r.Memory},
+	} {
+		if f.value == "" {
+			continue
+		}
+		q, err := resource.ParseQuantity(f.value)
+		if err != nil {
+			return req, fmt.Errorf("parsing runner.job_resources.%s: %w", f.name, err)
+		}
+		if q.Sign() <= 0 {
+			return req, fmt.Errorf("runner.job_resources.%s must be > 0 (got %q)", f.name, f.value)
+		}
+		if req.Limits == nil {
+			req.Limits = corev1.ResourceList{}
+		}
+		req.Limits[f.name] = q
+	}
+	return req, nil
 }
 
 // JobSecret describes a k8s Secret to mount into job pods.
@@ -197,6 +239,10 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("runner.shutdown_timeout (%s) must be <= runner.timeout (%s)", c.Runner.ShutdownTimeout, c.Runner.Timeout)
 	}
 
+	if _, err := c.Runner.JobResources.Requirements(); err != nil {
+		return err
+	}
+
 	// Cache.
 	if c.Cache.Enabled && c.Cache.Dir == "" {
 		return fmt.Errorf("cache.dir is required when cache is enabled")
@@ -264,6 +310,12 @@ func (c *Config) applyEnvOverrides() {
 	}
 	if v := os.Getenv("RUNNER_APT_PROXY_URL"); v != "" {
 		c.Runner.AptProxyURL = v
+	}
+	if v := os.Getenv("RUNNER_JOB_CPU"); v != "" {
+		c.Runner.JobResources.CPU = v
+	}
+	if v := os.Getenv("RUNNER_JOB_MEMORY"); v != "" {
+		c.Runner.JobResources.Memory = v
 	}
 	if v := os.Getenv("RUNNER_SHUTDOWN_TIMEOUT"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {

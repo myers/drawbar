@@ -23,6 +23,17 @@ data:
       {{- if .Values.runner.actionsUrl }}
       actions_url: {{ .Values.runner.actionsUrl | quote }}
       {{- end }}
+      {{- with .Values.runner.jobResources }}
+      {{- if or .cpu .memory }}
+      job_resources:
+        {{- if .cpu }}
+        cpu: {{ .cpu | quote }}
+        {{- end }}
+        {{- if .memory }}
+        memory: {{ .memory | quote }}
+        {{- end }}
+      {{- end }}
+      {{- end }}
       {{- if .Values.runner.jobSecrets }}
       job_secrets:
 {{ .Values.runner.jobSecrets | toYaml | indent 8 }}

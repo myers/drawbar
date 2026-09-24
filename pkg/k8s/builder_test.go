@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/utils/ptr"
 )
 
@@ -506,4 +507,31 @@ func TestBuildJob_RunIDLabelSanitized(t *testing.T) {
 		_, ok := job.Labels["drawbar.dev/run-id"]
 		assert.False(t, ok)
 	})
+}
+
+func TestBuildJob_RunnerResources(t *testing.T) {
+	cfg := JobConfig{
+		TaskID:          1,
+		Image:           "node:24-trixie",
+		ControllerImage: "drawbar:test",
+		RunnerResources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10")},
+		},
+	}
+	job, err := BuildJob(cfg)
+	require.NoError(t, err)
+
+	runner := job.Spec.Template.Spec.Containers[0]
+	cpu := runner.Resources.Limits[corev1.ResourceCPU]
+	assert.Equal(t, int64(10), cpu.Value(), "steps run in the runner container, so it carries the cap")
+
+	for _, c := range job.Spec.Template.Spec.InitContainers {
+		assert.Empty(t, c.Resources.Limits, "init container %s must not inherit the job cap", c.Name)
+	}
+}
+
+func TestBuildJob_NoRunnerResourcesByDefault(t *testing.T) {
+	job, err := BuildJob(JobConfig{TaskID: 1, Image: "node:24-trixie", ControllerImage: "drawbar:test"})
+	require.NoError(t, err)
+	assert.Empty(t, job.Spec.Template.Spec.Containers[0].Resources.Limits)
 }
