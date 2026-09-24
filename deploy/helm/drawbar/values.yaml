@@ -82,6 +82,14 @@ serviceAccount:
 
 rbac:
   create: true
+  # Grant create on secrets in the release namespace so the controller can
+  # write its registration Secret (<fullname>-credentials) on first start.
+  # create cannot be scoped to one name, so this lets the controller create
+  # any Secret there. Once that Secret exists, set this to false: the
+  # controller then only gets and updates that one Secret. If the Secret is
+  # later deleted, registration fails with a forbidden error until this is
+  # true again.
+  createCredentialsSecret: true
 
 # The image runs as numeric USER 1000; pinning it here keeps runAsNonRoot from
 # depending on the image silently, and fsGroup makes the cache PVC writable.

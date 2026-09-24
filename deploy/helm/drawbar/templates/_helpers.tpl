@@ -71,3 +71,12 @@ use seconds (e.g. "5400s" for 1.5h) for compound durations.
 {{- end -}}
 {{- add $secs 5 -}}
 {{- end -}}
+
+{{- /*
+The Secret the controller keeps its runner registration in. The deployment
+passes it as --secret-name and the credentials Role grants access to it alone,
+so both must come from here.
+*/ -}}
+{{- define "drawbar.credentialsSecretName" -}}
+{{- printf "%s-credentials" (include "drawbar.fullname" .) -}}
+{{- end -}}

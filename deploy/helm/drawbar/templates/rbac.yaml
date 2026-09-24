@@ -1,4 +1,26 @@
 {{- if .Values.rbac.create }}
+{{- /*
+Least privilege: every rule below is an API call the controller makes, and
+nothing else (drawbar#4). Before adding a verb, point at the call that needs it.
+
+  credentials Role (release namespace)
+    secrets get, update   pkg/server SecretStore.Load/Save, on the one
+                          credentials Secret only (resourceNames)
+    secrets create        SecretStore.Save on first registration; create cannot
+                          be name-scoped, so rbac.createCredentialsSecret gates it
+  jobs Role (job namespace)
+    jobs create           cmd/controller makeTaskHandler
+    jobs list, delete     cmd/controller cleanupOrphanedJobs, job teardown
+    pods get, list        pkg/k8s waitForPod, container status polling
+    pods/log get          pkg/k8s log and state-agent streams
+    pvcs list, delete     cmd/controller cleanupOrphanedCachePVCs, pkg/snapshot
+    pvcs create           pkg/snapshot workspace PVCs (snapshot.enabled)
+    volumesnapshots       pkg/snapshot create/get/list/delete (snapshot.enabled)
+
+Deliberately absent: pods/exec (the state stream is read from pods/log since
+bug 026), secrets in the job namespace (jobSecrets reach pods by reference;
+the kubelet reads them, not the controller), and watch (the controller polls).
+*/}}
 # Role for credential storage in the controller namespace
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -8,7 +30,13 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["get", "create", "update"]
+    resourceNames: [{{ include "drawbar.credentialsSecretName" . | quote }}]
+    verbs: ["get", "update"]
+  {{- if .Values.rbac.createCredentialsSecret }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -33,27 +61,21 @@ metadata:
 rules:
   - apiGroups: ["batch"]
     resources: ["jobs"]
-    verbs: ["create", "get", "list", "watch", "delete"]
+    verbs: ["create", "list", "delete"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["get", "list"]
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
-  # pods/exec is used by k8s.WatchJob to read the entrypoint's state.jsonl
-  # from inside the runner container for real-time step lifecycle tracking.
-  - apiGroups: [""]
-    resources: ["pods/exec"]
-    verbs: ["create"]
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get"]
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
-    verbs: ["create", "get", "list", "delete"]
+    verbs: [{{ if .Values.snapshot.enabled }}"create", {{ end }}"list", "delete"]
+  {{- if .Values.snapshot.enabled }}
   - apiGroups: ["snapshot.storage.k8s.io"]
     resources: ["volumesnapshots"]
     verbs: ["create", "get", "list", "delete"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

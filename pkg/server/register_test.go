@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,8 +19,11 @@ import (
 	"connectrpc.com/connect"
 
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // --- FileStore ---
@@ -301,4 +305,39 @@ func TestEnsureRegistered_NoCredentialsNoToken(t *testing.T) {
 	})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no existing registration")
+}
+
+// With the chart's rbac.createCredentialsSecret=false the controller may only
+// get and update its own Secret, so re-saving an existing registration must not
+// need create.
+func TestSecretStore_Save_ExistingSecretNeedsNoCreate(t *testing.T) {
+	existing := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "runner-creds", Namespace: "ns"}}
+	client := fake.NewSimpleClientset(existing)
+	client.PrependReactor("create", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, k8serrors.NewForbidden(corev1.Resource("secrets"), "", fmt.Errorf("create not allowed"))
+	})
+	store := &SecretStore{Client: client, Namespace: "ns", Name: "runner-creds"}
+	ctx := context.Background()
+
+	require.NoError(t, store.Save(ctx, &Registration{ID: 1, UUID: "v1"}))
+	loaded, err := store.Load(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, loaded)
+	assert.Equal(t, "v1", loaded.UUID)
+}
+
+// A fresh install has no Secret yet: Save creates it.
+func TestSecretStore_Save_CreatesWhenMissing(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	store := &SecretStore{Client: client, Namespace: "ns", Name: "runner-creds"}
+	ctx := context.Background()
+
+	require.NoError(t, store.Save(ctx, &Registration{ID: 1, UUID: "v1"}))
+	var creates int
+	for _, a := range client.Actions() {
+		if a.GetVerb() == "create" {
+			creates++
+		}
+	}
+	assert.Equal(t, 1, creates)
 }

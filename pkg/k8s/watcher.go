@@ -18,16 +18,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/remotecommand"
 )
-
-// PodExecutor opens a streaming exec session against a pod container. The
-// returned reader streams stdout from the command. The caller MUST Close it.
-type PodExecutor interface {
-	ExecStream(ctx context.Context, namespace, pod, container string, cmd []string) (io.ReadCloser, error)
-}
 
 // LogStreamer opens a log stream for a container.
 type LogStreamer interface {
@@ -39,7 +30,6 @@ const defaultLogErrorTerminationTimeout = 30 * time.Second
 // WatchConfig controls polling behavior.
 type WatchConfig struct {
 	PollInterval time.Duration
-	Executor     PodExecutor                // optional; defaults to SPDYExecutor
 	Streamer     LogStreamer                // optional; defaults to K8sLogStreamer
 	CommandProc  *reporter.CommandProcessor // optional; if set, parses workflow commands from log lines
 	// LogErrorTerminationTimeout bounds the wait for the runner container
@@ -58,16 +48,6 @@ func DefaultWatchConfig() WatchConfig {
 	}
 }
 
-// SPDYExecutor implements PodExecutor using the k8s SPDY protocol.
-type SPDYExecutor struct {
-	Client  kubernetes.Interface
-	RestCfg *rest.Config
-}
-
-func (s *SPDYExecutor) ExecStream(ctx context.Context, namespace, pod, container string, cmd []string) (io.ReadCloser, error) {
-	return execStream(ctx, s.Client, s.RestCfg, namespace, pod, container, cmd)
-}
-
 // K8sLogStreamer implements LogStreamer using the k8s log API.
 type K8sLogStreamer struct {
 	Client kubernetes.Interface
@@ -81,20 +61,17 @@ func (l *K8sLogStreamer) StreamLogs(ctx context.Context, namespace, pod, contain
 }
 
 // WatchJob monitors the runner container, streams logs, and tracks step state
-// via the entrypoint's state.jsonl file.
-func WatchJob(ctx context.Context, client kubernetes.Interface, restCfg *rest.Config, namespace, jobName string, rep *reporter.Reporter, cfg WatchConfig) (runnerv1.Result, error) {
-	executor := cfg.Executor
-	if executor == nil {
-		executor = &SPDYExecutor{Client: client, RestCfg: restCfg}
-	}
+// from the entrypoint's state.jsonl, read through the state-agent container's
+// log (pods/log). It never execs into the pod.
+func WatchJob(ctx context.Context, client kubernetes.Interface, namespace, jobName string, rep *reporter.Reporter, cfg WatchConfig) (runnerv1.Result, error) {
 	streamer := cfg.Streamer
 	if streamer == nil {
 		streamer = &K8sLogStreamer{Client: client}
 	}
-	return watchJobWith(ctx, client, executor, streamer, namespace, jobName, rep, cfg)
+	return watchJobWith(ctx, client, streamer, namespace, jobName, rep, cfg)
 }
 
-func watchJobWith(ctx context.Context, client kubernetes.Interface, executor PodExecutor, streamer LogStreamer, namespace, jobName string, rep *reporter.Reporter, cfg WatchConfig) (runnerv1.Result, error) {
+func watchJobWith(ctx context.Context, client kubernetes.Interface, streamer LogStreamer, namespace, jobName string, rep *reporter.Reporter, cfg WatchConfig) (runnerv1.Result, error) {
 	if cfg.PollInterval == 0 {
 		cfg.PollInterval = 500 * time.Millisecond
 	}
@@ -305,38 +282,6 @@ func routeStateEvent(event types.StateEvent, rep *reporter.Reporter) {
 		finish(stepIdx, runnerv1.Result_RESULT_SKIPPED)
 		slog.Info("step skipped (condition false)", "step", event.Step, "report", stepIdx, "name", event.Name)
 	}
-}
-
-// execStream runs a command in a running container and returns a reader that
-// streams stdout. The command keeps running until it exits or the caller
-// closes the reader. Stderr is discarded.
-func execStream(ctx context.Context, client kubernetes.Interface, restCfg *rest.Config, namespace, podName, container string, cmd []string) (io.ReadCloser, error) {
-	req := client.CoreV1().RESTClient().Post().
-		Resource("pods").
-		Name(podName).
-		Namespace(namespace).
-		SubResource("exec").
-		VersionedParams(&corev1.PodExecOptions{
-			Container: container,
-			Command:   cmd,
-			Stdout:    true,
-			Stderr:    false,
-		}, scheme.ParameterCodec)
-
-	exec, err := remotecommand.NewSPDYExecutor(restCfg, "POST", req.URL())
-	if err != nil {
-		return nil, fmt.Errorf("creating SPDY executor: %w", err)
-	}
-
-	pr, pw := io.Pipe()
-	go func() {
-		err := exec.StreamWithContext(ctx, remotecommand.StreamOptions{
-			Stdout: pw,
-		})
-		// Close the writer so the reader sees EOF (or the error).
-		pw.CloseWithError(err)
-	}()
-	return pr, nil
 }
 
 // getContainerResult checks the runner container's exit code.

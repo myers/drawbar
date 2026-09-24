@@ -74,23 +74,6 @@ func (f *fakeForgejoServer) serveMux(prefix string) *http.ServeMux {
 	return mux
 }
 
-type mockExecutor struct {
-	mu      sync.Mutex
-	outputs []string
-	idx     int
-}
-
-func (m *mockExecutor) ExecStream(_ context.Context, _, _, _ string, _ []string) (io.ReadCloser, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	i := m.idx
-	m.idx++
-	if i < len(m.outputs) {
-		return io.NopCloser(strings.NewReader(m.outputs[i])), nil
-	}
-	return nil, fmt.Errorf("container terminated")
-}
-
 type mockStreamer struct {
 	content string
 }
@@ -154,19 +137,10 @@ func TestMakeTaskHandler_RunStep_Success(t *testing.T) {
 		}
 	}()
 
-	// 3. Mock executor that returns state events showing step success.
-	executor := &mockExecutor{
-		outputs: []string{
-			`{"event":"start","step":0,"name":"echo","exit_code":0,"time":"t1"}`,
-			`{"event":"start","step":0,"name":"echo","exit_code":0,"time":"t1"}
-{"event":"end","step":0,"name":"echo","exit_code":0,"time":"t2"}`,
-		},
-	}
-
-	// 4. Mock log streamer.
+	// 3. Mock log streamer.
 	streamer := &mockStreamer{content: "hello world\n"}
 
-	// 5. Build task with simple workflow.
+	// 4. Build task with simple workflow.
 	task := &runnerv1.Task{
 		Id: taskID,
 		WorkflowPayload: []byte(`name: Test
@@ -186,7 +160,7 @@ jobs:
 		Secrets: map[string]string{},
 	}
 
-	// 6. Run handler.
+	// 5. Run handler.
 	handler := makeTaskHandler(TaskHandlerConfig{
 		K8sClient:    k8sClient,
 		ServerClient: forgejoClient,
@@ -195,7 +169,6 @@ jobs:
 		Timeout:      5 * time.Minute,
 		WatchConfig: k8s.WatchConfig{
 			PollInterval: 20 * time.Millisecond,
-			Executor:     executor,
 			Streamer:     streamer,
 		},
 	})
@@ -204,7 +177,7 @@ jobs:
 	defer cancel()
 	handler(ctx, task)
 
-	// 7. Verify.
+	// 6. Verify.
 	// Job should have been created.
 	jobs, err := k8sClient.BatchV1().Jobs("test-ns").List(context.Background(), metav1.ListOptions{})
 	require.NoError(t, err)
@@ -405,7 +378,6 @@ func defaultTaskContext() *structpb.Struct {
 func defaultWatchConfig() k8s.WatchConfig {
 	return k8s.WatchConfig{
 		PollInterval: 20 * time.Millisecond,
-		Executor:     &mockExecutor{outputs: []string{}},
 		Streamer:     &mockStreamer{content: ""},
 	}
 }
@@ -782,16 +754,6 @@ jobs:
 
 // --- Shutdown recovery test ---
 
-// blockingExecutor blocks ExecStream calls until ctx.Done fires, then returns
-// ctx.Err. Used to simulate a long-running pod that's still mid-execution
-// when the controller decides to shut down.
-type blockingExecutor struct{}
-
-func (blockingExecutor) ExecStream(ctx context.Context, _, _, _ string, _ []string) (io.ReadCloser, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
 // blockingStreamer returns a reader that blocks on Read until ctx is cancelled.
 type blockingStreamer struct{}
 
@@ -816,7 +778,7 @@ func TestMakeTaskHandler_ShutdownRecovery_ReportsFailureAndDeletesJob(t *testing
 
 	// 2. Fake k8s client; create a pod for the job once it appears so
 	//    waitForContainerRunning unblocks and we get into the streaming phase
-	//    where the blocking executor/streamer can be cancelled.
+	//    where the blocking streamer can be cancelled.
 	k8sClient := fake.NewSimpleClientset()
 	spawnCtx := t.Context()
 	go func() {
@@ -879,7 +841,6 @@ jobs:
 		Timeout:      5 * time.Minute,
 		WatchConfig: k8s.WatchConfig{
 			PollInterval: 20 * time.Millisecond,
-			Executor:     blockingExecutor{},
 			Streamer:     blockingStreamer{},
 		},
 	})

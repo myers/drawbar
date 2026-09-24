@@ -190,21 +190,7 @@ jobs:
 		}
 	}()
 
-	// 3. Mock executor returning state events for 2 steps.
-	executor := &runTestExecutor{
-		outputs: []string{
-			`{"event":"start","step":0,"name":"echo building","exit_code":0,"time":"t1"}`,
-			`{"event":"start","step":0,"name":"echo building","exit_code":0,"time":"t1"}
-{"event":"end","step":0,"name":"echo building","exit_code":0,"time":"t2"}
-{"event":"start","step":1,"name":"echo testing","exit_code":0,"time":"t3"}`,
-			`{"event":"start","step":0,"name":"echo building","exit_code":0,"time":"t1"}
-{"event":"end","step":0,"name":"echo building","exit_code":0,"time":"t2"}
-{"event":"start","step":1,"name":"echo testing","exit_code":0,"time":"t3"}
-{"event":"end","step":1,"name":"echo testing","exit_code":0,"time":"t4"}`,
-		},
-	}
-
-	// 4. Config.
+	// 3. Config.
 	credFile := filepath.Join(t.TempDir(), "creds.json")
 	cfg := &config.Config{
 		Server: config.ServerConfig{
@@ -225,7 +211,7 @@ jobs:
 	parsedLabels, err := parseLabels(cfg.Runner.Labels)
 	require.NoError(t, err)
 
-	// 5. Run with timeout — cancel after task should be done.
+	// 4. Run with timeout — cancel after task should be done.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 
 	// Cancel run() once the task result has been reported. Outer ctx
@@ -256,13 +242,12 @@ jobs:
 		logger:    slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})),
 		watchCfg: k8s.WatchConfig{
 			PollInterval: 20 * time.Millisecond,
-			Executor:     executor,
 			Streamer:     &runTestStreamer{content: "building output\ntesting output\n"},
 		},
 	})
 	require.NoError(t, err)
 
-	// 6. Verify.
+	// 5. Verify.
 	fjs.mu.Lock()
 	defer fjs.mu.Unlock()
 	assert.True(t, fjs.taskServed, "task should have been fetched")
@@ -285,23 +270,6 @@ jobs:
 }
 
 // --- Test helpers ---
-
-type runTestExecutor struct {
-	mu      sync.Mutex
-	outputs []string
-	idx     int
-}
-
-func (m *runTestExecutor) ExecStream(_ context.Context, _, _, _ string, _ []string) (io.ReadCloser, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	i := m.idx
-	m.idx++
-	if i < len(m.outputs) {
-		return io.NopCloser(strings.NewReader(m.outputs[i])), nil
-	}
-	return nil, fmt.Errorf("container terminated")
-}
 
 type runTestStreamer struct {
 	content string

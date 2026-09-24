@@ -73,3 +73,11 @@ log:
 serviceAccount:
   create: true
   name: drawbar-runner
+
+rbac:
+  create: true
+  # drawbar-credentials already exists on gir (see the header), so the
+  # controller only needs get/update on that one Secret, not create on every
+  # Secret in namespace gitea (drawbar#4). If it is ever lost, set this to
+  # true for the re-registration, then back to false.
+  createCredentialsSecret: false

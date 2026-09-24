@@ -39,7 +39,7 @@ spec:
           args:
             - --config=/config/config.yaml
             - --job-namespace={{ include "drawbar.jobNamespace" . }}
-            - --secret-name={{ include "drawbar.fullname" . }}-credentials
+            - --secret-name={{ include "drawbar.credentialsSecretName" . }}
           env:
             - name: CONTROLLER_IMAGE
               value: {{ include "drawbar.image" . | quote }}

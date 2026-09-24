@@ -252,7 +252,6 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 	// Create task handler.
 	handler := makeTaskHandler(TaskHandlerConfig{
 		K8sClient:       deps.k8sClient,
-		RestConfig:      deps.restConfig,
 		ServerClient:    serverClient,
 		Labels:          deps.labels,
 		Namespace:       deps.namespace,
@@ -597,7 +596,6 @@ func cacheScope(taskCtx map[string]*structpb.Value) cache.Scope {
 // TaskHandlerConfig holds all dependencies for the task handler.
 type TaskHandlerConfig struct {
 	K8sClient       kubernetes.Interface
-	RestConfig      *rest.Config
 	ServerClient    *server.Client
 	Labels          labels.Labels
 	Namespace       string
@@ -856,7 +854,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		}
 		debugEnabled := task.GetSecrets()["ACTIONS_STEP_DEBUG"] == "true"
 		watchCfg.CommandProc = reporter.NewCommandProcessor(rep, debugEnabled)
-		result, err := k8s.WatchJob(ctx, cfg.K8sClient, cfg.RestConfig, cfg.Namespace, created.Name, rep, watchCfg)
+		result, err := k8s.WatchJob(ctx, cfg.K8sClient, cfg.Namespace, created.Name, rep, watchCfg)
 		if err != nil {
 			slog.Error("job watch error", "error", err)
 			rep.AddLog(fmt.Sprintf("Job execution error: %v", err))

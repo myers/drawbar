@@ -231,12 +231,14 @@ func (s *SecretStore) Save(ctx context.Context, reg *Registration) error {
 		},
 	}
 
-	// Try create first, update if it already exists.
-	_, err = s.Client.CoreV1().Secrets(s.Namespace).Create(ctx, secret, metav1.CreateOptions{})
-	if err != nil {
-		if k8serrors.IsAlreadyExists(err) {
-			_, err = s.Client.CoreV1().Secrets(s.Namespace).Update(ctx, secret, metav1.UpdateOptions{})
-		}
+	// Update first and create only when the Secret is missing. The chart's
+	// Role grants get/update on this one Secret by name; create cannot be
+	// name-scoped, so it is granted only where the Secret must be created
+	// (rbac.createCredentialsSecret). Once the Secret exists, saving never
+	// needs create.
+	_, err = s.Client.CoreV1().Secrets(s.Namespace).Update(ctx, secret, metav1.UpdateOptions{})
+	if k8serrors.IsNotFound(err) {
+		_, err = s.Client.CoreV1().Secrets(s.Namespace).Create(ctx, secret, metav1.CreateOptions{})
 	}
 	if err != nil {
 		return fmt.Errorf("saving secret %s/%s: %w", s.Namespace, s.Name, err)

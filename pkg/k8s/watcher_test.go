@@ -22,28 +22,6 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 )
 
-// mockPodExecutor implements PodExecutor for testing.
-type mockPodExecutor struct {
-	mu      sync.Mutex
-	outputs []string // sequential outputs for each ExecStream call
-	errs    []error
-	idx     int
-}
-
-func (m *mockPodExecutor) ExecStream(_ context.Context, _, _, _ string, _ []string) (io.ReadCloser, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	i := m.idx
-	m.idx++
-	if i < len(m.errs) && m.errs[i] != nil {
-		return nil, m.errs[i]
-	}
-	if i < len(m.outputs) {
-		return io.NopCloser(strings.NewReader(m.outputs[i])), nil
-	}
-	return nil, fmt.Errorf("terminated")
-}
-
 // mockLogStreamer implements LogStreamer for testing.
 type mockLogStreamer struct {
 	content string
@@ -463,20 +441,13 @@ func TestWatchJobWith_Success(t *testing.T) {
 	_, err := client.CoreV1().Pods(ns).Create(context.Background(), pod, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	executor := &mockPodExecutor{
-		outputs: []string{
-			`{"event":"start","step":0,"name":"Build","exit_code":0,"time":"t1"}`,
-			`{"event":"start","step":0,"name":"Build","exit_code":0,"time":"t1"}
-{"event":"end","step":0,"name":"Build","exit_code":0,"time":"t2"}`,
-		},
-	}
 	logStreamer := &mockLogStreamer{content: "build output\n"}
 	rep := newTestReporter(1, 1)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	result, err := watchJobWith(ctx, client, executor, logStreamer, ns, jobName, rep, WatchConfig{PollInterval: 20 * time.Millisecond})
+	result, err := watchJobWith(ctx, client, logStreamer, ns, jobName, rep, WatchConfig{PollInterval: 20 * time.Millisecond})
 	require.NoError(t, err)
 	assert.Equal(t, runnerv1.Result_RESULT_SUCCESS, result)
 }
@@ -501,14 +472,13 @@ func TestWatchJobWith_Failure(t *testing.T) {
 	_, err := client.CoreV1().Pods(ns).Create(context.Background(), pod, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	executor := &mockPodExecutor{errs: []error{fmt.Errorf("terminated")}}
 	logStreamer := &mockLogStreamer{content: "error output\n"}
 	rep := newTestReporter(1, 1)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	result, err := watchJobWith(ctx, client, executor, logStreamer, ns, jobName, rep, WatchConfig{PollInterval: 20 * time.Millisecond})
+	result, err := watchJobWith(ctx, client, logStreamer, ns, jobName, rep, WatchConfig{PollInterval: 20 * time.Millisecond})
 	require.NoError(t, err)
 	assert.Equal(t, runnerv1.Result_RESULT_FAILURE, result)
 }
@@ -516,11 +486,10 @@ func TestWatchJobWith_Failure(t *testing.T) {
 func TestDefaultWatchConfig(t *testing.T) {
 	cfg := DefaultWatchConfig()
 	assert.Equal(t, 500*time.Millisecond, cfg.PollInterval)
-	assert.Nil(t, cfg.Executor)
 	assert.Nil(t, cfg.Streamer)
 }
 
-func TestWatchJob_UsesConfigExecutor(t *testing.T) {
+func TestWatchJob_UsesConfigStreamer(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	ns := "default"
 	jobName := "cfg-job"
@@ -540,17 +509,15 @@ func TestWatchJob_UsesConfigExecutor(t *testing.T) {
 	_, err := client.CoreV1().Pods(ns).Create(context.Background(), pod, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	executor := &mockPodExecutor{errs: []error{fmt.Errorf("terminated")}}
 	logStreamer := &mockLogStreamer{content: ""}
 	rep := newTestReporter(1, 0)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	// WatchJob (the public function) should use Executor/Streamer from config.
-	result, err := WatchJob(ctx, client, nil, ns, jobName, rep, WatchConfig{
+	// WatchJob (the public function) should use the Streamer from config.
+	result, err := WatchJob(ctx, client, ns, jobName, rep, WatchConfig{
 		PollInterval: 20 * time.Millisecond,
-		Executor:     executor,
 		Streamer:     logStreamer,
 	})
 	require.NoError(t, err)
@@ -581,54 +548,6 @@ func TestWaitForContainerRunning_ErrImagePull(t *testing.T) {
 }
 
 // --- streamStateFileWith and drainStateFile ---
-
-// findFlagValue scans cmd for `flag` and returns the next argument's value.
-// Returns "" if not found.
-func findFlagValue(cmd []string, flag string) string {
-	for i := 0; i < len(cmd)-1; i++ {
-		if cmd[i] == flag {
-			return cmd[i+1]
-		}
-	}
-	return ""
-}
-
-// recordingExecutor records every ExecStream invocation and serves outputs
-// from a programmable script.
-type recordingExecutor struct {
-	mu      sync.Mutex
-	calls   [][]string
-	outputs []string
-	errs    []error
-	idx     int
-}
-
-func (r *recordingExecutor) ExecStream(_ context.Context, _, _, _ string, cmd []string) (io.ReadCloser, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.calls = append(r.calls, append([]string(nil), cmd...))
-	i := r.idx
-	r.idx++
-	if i < len(r.errs) && r.errs[i] != nil {
-		return nil, r.errs[i]
-	}
-	if i < len(r.outputs) {
-		return io.NopCloser(strings.NewReader(r.outputs[i])), nil
-	}
-	return nil, fmt.Errorf("terminated")
-}
-
-func (r *recordingExecutor) callCount() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.calls)
-}
-
-func (r *recordingExecutor) callAt(i int) []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.calls[i]
-}
 
 // recordingLogStreamer serves a single canned output string from
 // StreamLogs and records which container was asked for. Used by the
@@ -847,7 +766,6 @@ func TestWatchJobWith_LogStreamErrorWaitsForTermination(t *testing.T) {
 		}, metav1.UpdateOptions{})
 	}()
 
-	executor := &mockPodExecutor{errs: []error{fmt.Errorf("terminated")}}
 	logStreamer := &erroringLogStreamer{
 		content: "build output\n",
 		readErr: fmt.Errorf("connection reset by peer"),
@@ -857,7 +775,7 @@ func TestWatchJobWith_LogStreamErrorWaitsForTermination(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	result, err := watchJobWith(ctx, client, executor, logStreamer, ns, jobName, rep, WatchConfig{PollInterval: 20 * time.Millisecond})
+	result, err := watchJobWith(ctx, client, logStreamer, ns, jobName, rep, WatchConfig{PollInterval: 20 * time.Millisecond})
 	require.NoError(t, err)
 	assert.Equal(t, runnerv1.Result_RESULT_SUCCESS, result)
 }
@@ -908,16 +826,13 @@ func TestWatchJobWith_EOFWaitsForTerminationStatus(t *testing.T) {
 		}, metav1.UpdateOptions{})
 	}()
 
-	// Post-exit drain exec hits "container not found" — exactly the warning
-	// the bug 023 timeline shows. This must not propagate as failure.
-	executor := &mockPodExecutor{errs: []error{fmt.Errorf("unable to upgrade connection: container not found (\"runner\")")}}
 	logStreamer := &mockLogStreamer{content: "build output\n"} // clean EOF
 	rep := newTestReporter(1, 1)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	result, err := watchJobWith(ctx, client, executor, logStreamer, ns, jobName, rep,
+	result, err := watchJobWith(ctx, client, logStreamer, ns, jobName, rep,
 		WatchConfig{PollInterval: 20 * time.Millisecond})
 	require.NoError(t, err)
 	assert.Equal(t, runnerv1.Result_RESULT_SUCCESS, result)
