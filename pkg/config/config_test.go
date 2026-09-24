@@ -462,3 +462,44 @@ func TestValidate_ServiceResourcesAndMinFree(t *testing.T) {
 	cfg.Cache.MinFreeBytes = -1
 	assert.Error(t, cfg.Validate())
 }
+
+func TestSeccompProfile_DefaultsToRuntimeDefault(t *testing.T) {
+	assert.Equal(t, "RuntimeDefault", Default().Runner.SeccompProfile)
+
+	tmp, err := os.CreateTemp("", "drawbar-cfg-*.yaml")
+	require.NoError(t, err)
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString("server:\n  url: https://example\nrunner:\n  labels: [\"x:docker://alpine\"]\n")
+	require.NoError(t, err)
+	tmp.Close()
+	cfg, err := Load(tmp.Name())
+	require.NoError(t, err)
+	assert.Equal(t, "RuntimeDefault", cfg.Runner.SeccompProfile, "a config file without the key keeps the default")
+}
+
+func TestSeccompProfile_OptOut(t *testing.T) {
+	tmp, err := os.CreateTemp("", "drawbar-cfg-*.yaml")
+	require.NoError(t, err)
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString("server:\n  url: https://example\nrunner:\n  labels: [\"x:docker://alpine\"]\n  seccomp_profile: Unconfined\n")
+	require.NoError(t, err)
+	tmp.Close()
+	cfg, err := Load(tmp.Name())
+	require.NoError(t, err)
+	require.NoError(t, cfg.Validate())
+	assert.Equal(t, "Unconfined", cfg.Runner.SeccompProfile)
+
+	t.Setenv("RUNNER_SECCOMP_PROFILE", "RuntimeDefault")
+	cfg, err = Load(tmp.Name())
+	require.NoError(t, err)
+	assert.Equal(t, "RuntimeDefault", cfg.Runner.SeccompProfile, "env overrides the file")
+}
+
+func TestValidate_SeccompProfile(t *testing.T) {
+	cfg := Default()
+	cfg.Server.URL = "http://localhost:3000"
+	for _, bad := range []string{"", "Localhost", "runtimedefault", "unconfined "} {
+		cfg.Runner.SeccompProfile = bad
+		assert.ErrorContains(t, cfg.Validate(), "runner.seccomp_profile", "%q", bad)
+	}
+}

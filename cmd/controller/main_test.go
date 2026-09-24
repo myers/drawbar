@@ -1044,8 +1044,20 @@ func TestIsBuildKitImage(t *testing.T) {
 	assert.True(t, isBuildKitImage("moby/buildkit:rootless"))
 	assert.True(t, isBuildKitImage("moby/buildkit:latest"))
 	assert.True(t, isBuildKitImage("docker.io/moby/buildkit:v0.20"))
+	assert.True(t, isBuildKitImage("moby/buildkit"))
+	assert.True(t, isBuildKitImage("moby/buildkit@sha256:0123456789abcdef"))
+	assert.True(t, isBuildKitImage("moby/buildkit:rootless@sha256:0123456789abcdef"))
+	assert.True(t, isBuildKitImage("index.docker.io/moby/buildkit:rootless"))
 	assert.False(t, isBuildKitImage("postgres:16"))
 	assert.False(t, isBuildKitImage("alpine"))
+	// Only the real image gets the Unconfined seccomp exception: a
+	// workflow must not earn it by naming any image that contains the
+	// string (#6).
+	assert.False(t, isBuildKitImage("evil.example/moby/buildkit:rootless"))
+	assert.False(t, isBuildKitImage("docker.io/attacker/moby/buildkit"))
+	assert.False(t, isBuildKitImage("moby/buildkit-evil:rootless"))
+	assert.False(t, isBuildKitImage("notmoby/buildkit:rootless"))
+	assert.False(t, isBuildKitImage("localhost:5000/moby/buildkit:rootless"))
 }
 
 func TestConvertServices_BuildKitAutoDetect(t *testing.T) {

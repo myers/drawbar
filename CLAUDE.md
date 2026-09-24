@@ -175,9 +175,23 @@ exists.
 - **Building k8s objects**: go through `pkg/k8s/builder.go::BuildJob`. It
   is the single place that knows the pod shape (init containers in order:
   service sidecars -> wait-for-services -> setup-shim, then the runner
-  container). All containers get a hardened SecurityContext (drop ALL caps,
-  no privilege escalation; `RunAsNonRoot` is intentionally **not** set
-  because common CI images run as root).
+  container). Security posture of job pods (#6):
+  - Pod: `hostUsers: false` (user namespace), `seccompProfile:
+    RuntimeDefault` (`runner.seccomp_profile`; gir's kubelet has
+    `seccompDefault` off, so unset would mean Unconfined),
+    `automountServiceAccountToken: false`, `enableServiceLinks: false`.
+  - Containers running the job's image (runner, wait-for-services,
+    services): run as the image's USER (often uid 0) inside the userns,
+    no privilege escalation, drop ALL and add back SETUID, SETGID, CHOWN,
+    FOWNER, DAC_OVERRIDE for package managers and tar. `RunAsNonRoot` is
+    intentionally **not** set because common CI images run as root.
+  - setup-shim and state-agent (drawbar's image): uid/gid 1000,
+    `runAsNonRoot`, read-only root filesystem, drop ALL with no add-back.
+    `/shim/state.jsonl` is 0666 so a runner of any uid can append.
+  - Exception: a `moby/buildkit` service (exact Docker Hub repository,
+    `isBuildKitImage`) runs Unconfined seccomp with privilege escalation
+    for rootlesskit. That is why the job namespace can't enforce PSA
+    `baseline` yet (see #4).
 - **Controller/entrypoint boundary**: anything crossing it goes through
   `pkg/types` (`Manifest`, `ManifestStep`, `EvalContext`, `StateEvent`,
   `StepResult`) and is JSON. Don't pass Go structs across by other means.

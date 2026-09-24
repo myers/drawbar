@@ -54,7 +54,16 @@ type JobConfig struct {
 	RunnerResources corev1.ResourceRequirements // limits for the runner container (zero value = unbounded); its ephemeral-storage limit also caps /workspace
 	// ServiceResources caps each service sidecar (zero value = unbounded).
 	ServiceResources corev1.ResourceRequirements
+	// SeccompProfile is the pod-level seccomp profile type every container
+	// inherits unless it sets its own (the BuildKit sidecar does). Empty =
+	// RuntimeDefault. Unconfined is the operator's opt-out for runners
+	// whose workflows need syscalls RuntimeDefault blocks.
+	SeccompProfile corev1.SeccompProfileType
 }
+
+// helperUID is the USER of drawbar's own image, which setup-shim and
+// state-agent run.
+const helperUID int64 = 1000
 
 // Size caps for drawbar's own emptyDirs. /shim holds the entrypoint binary,
 // the manifest and the state stream; /actions the action trees setup-shim
@@ -102,14 +111,17 @@ var (
 func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 	jobName := fmt.Sprintf("drawbar-run-%d", cfg.TaskID)
 
-	// Hardened container security context. RunAsUser/RunAsNonRoot are
-	// intentionally NOT set: drawbar pods opt into user namespaces
-	// (HostUsers: false), so the image's USER directive (typically root)
-	// maps to a high unprivileged host uid. Drop:ALL strips host caps; we
-	// add back the standard CI set (SETUID/SETGID for package-manager
-	// privilege drop, CHOWN/FOWNER/DAC_OVERRIDE for tarball extraction
-	// and config-file rewrites). Inside the userns these are scoped to
-	// the pod and harmless on the host.
+	// Security context for the containers that run the job's image (the
+	// runner, wait-for-services, and services without an override).
+	// RunAsUser/RunAsNonRoot are intentionally NOT set: drawbar pods opt
+	// into user namespaces (HostUsers: false), so the image's USER
+	// directive (typically root) maps to a high unprivileged host uid.
+	// Drop:ALL strips host caps; we add back the standard CI set
+	// (SETUID/SETGID for package-manager privilege drop,
+	// CHOWN/FOWNER/DAC_OVERRIDE for tarball extraction and config-file
+	// rewrites). Inside the userns these are scoped to the pod and
+	// harmless on the host. What is left is the kernel surface a userns
+	// root can reach, which the pod-level seccomp profile narrows.
 	containerSecurity := &corev1.SecurityContext{
 		AllowPrivilegeEscalation: ptr.To(false),
 		Capabilities: &corev1.Capabilities{
@@ -122,6 +134,23 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 				"DAC_OVERRIDE",
 			},
 		},
+	}
+
+	// setup-shim and state-agent run drawbar's own image and write only to
+	// the shim and actions emptyDirs, so they get no root, no capabilities
+	// and a read-only root filesystem.
+	helperSecurity := &corev1.SecurityContext{
+		RunAsNonRoot:             ptr.To(true),
+		RunAsUser:                ptr.To(helperUID),
+		RunAsGroup:               ptr.To(helperUID),
+		ReadOnlyRootFilesystem:   ptr.To(true),
+		AllowPrivilegeEscalation: ptr.To(false),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+	}
+
+	seccomp := cfg.SeccompProfile
+	if seccomp == "" {
+		seccomp = corev1.SeccompProfileTypeRuntimeDefault
 	}
 
 	labels := map[string]string{
@@ -243,10 +272,11 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 
 	// `touch /shim/state.jsonl` so the state-agent sidecar can `os.Open`
 	// it without racing the runner container's first write. The file is
-	// guaranteed to exist for both subsequent containers.
+	// guaranteed to exist for both subsequent containers. setup-shim runs
+	// as uid 1000; mode 0666 lets a runner image with any USER append.
 	setupCmd := fmt.Sprintf(
 		"cp /entrypoint /shim/entrypoint && chmod +x /shim/entrypoint && "+
-			"touch /shim/state.jsonl && "+
+			"touch /shim/state.jsonl && chmod 666 /shim/state.jsonl && "+
 			"cat > /shim/manifest.json << '%s'\n%s\n%s\n"+
 			"exec /shim/entrypoint setup /shim/manifest.json",
 		delimiter, string(manifestJSON), delimiter)
@@ -256,7 +286,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		Image:           controllerImage,
 		Command:         []string{"/bin/sh", "-c"},
 		Args:            []string{setupCmd},
-		SecurityContext: containerSecurity,
+		SecurityContext: helperSecurity,
 		Resources:       setupShimResources,
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: "shim", MountPath: "/shim"},
@@ -280,7 +310,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		Image:           controllerImage,
 		RestartPolicy:   ptr.To(corev1.ContainerRestartPolicyAlways),
 		Command:         []string{"/shim/entrypoint", "tail", "/shim/state.jsonl"},
-		SecurityContext: containerSecurity,
+		SecurityContext: helperSecurity,
 		Resources:       stateAgentResources,
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: "shim", MountPath: "/shim"},
@@ -350,11 +380,20 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
 				Spec: corev1.PodSpec{
-					HostUsers:      ptr.To(false), // userns: pod uid 0 maps to high host uid
-					RestartPolicy:  corev1.RestartPolicyNever,
-					InitContainers: initContainers,
-					Containers:     []corev1.Container{runner},
-					Volumes:        volumes,
+					HostUsers: ptr.To(false), // userns: pod uid 0 maps to high host uid
+					// kubelet seccompDefault may be off (as on gir),
+					// which makes an unset profile Unconfined.
+					SecurityContext: &corev1.PodSecurityContext{
+						SeccompProfile: &corev1.SeccompProfile{Type: seccomp},
+					},
+					// Steps get no k8s API token and no *_SERVICE_HOST
+					// env describing the namespace's Services.
+					AutomountServiceAccountToken: ptr.To(false),
+					EnableServiceLinks:           ptr.To(false),
+					RestartPolicy:                corev1.RestartPolicyNever,
+					InitContainers:               initContainers,
+					Containers:                   []corev1.Container{runner},
+					Volumes:                      volumes,
 				},
 			},
 		},

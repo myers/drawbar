@@ -40,6 +40,9 @@ data:
         {{- end }}
       {{- end }}
       {{- end }}
+      {{- if .Values.runner.seccompProfile }}
+      seccomp_profile: {{ .Values.runner.seccompProfile | quote }}
+      {{- end }}
       {{- if .Values.runner.jobSecrets }}
       job_secrets:
 {{ .Values.runner.jobSecrets | toYaml | indent 8 }}

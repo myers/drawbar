@@ -59,6 +59,14 @@ runner:
     memory: ""
     ephemeralStorage: ""
 
+  # Seccomp profile of every job pod: RuntimeDefault or Unconfined. Keep
+  # RuntimeDefault; kubelets with seccompDefault off otherwise run jobs
+  # Unconfined. Unconfined is the opt-out for a runner whose workflows need
+  # syscalls the default profile blocks (unshare for bwrap or rootless
+  # podman in a step). A moby/buildkit service sidecar is Unconfined either
+  # way; rootlesskit needs it.
+  seccompProfile: RuntimeDefault
+
   # K8s secrets to mount into job pods (e.g., BuildKit TLS certs)
   jobSecrets: []
   # - name: buildkit-client-certs

@@ -253,6 +253,7 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 		slog.Info("job pods capped", "cpu", cfg.Runner.JobResources.CPU, "memory", cfg.Runner.JobResources.Memory,
 			"ephemeral_storage", cfg.Runner.JobResources.EphemeralStorage)
 	}
+	slog.Info("job pod seccomp profile", "profile", cfg.Runner.SeccompProfile)
 	if len(serviceResources.Limits) > 0 {
 		slog.Info("job services capped", "cpu", cfg.Runner.ServiceResources.CPU, "memory", cfg.Runner.ServiceResources.Memory,
 			"ephemeral_storage", cfg.Runner.ServiceResources.EphemeralStorage)
@@ -277,6 +278,7 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 		AptProxyURL:      cfg.Runner.AptProxyURL,
 		RunnerResources:  runnerResources,
 		ServiceResources: serviceResources,
+		SeccompProfile:   corev1.SeccompProfileType(cfg.Runner.SeccompProfile),
 	})
 
 	// Create poller.
@@ -624,6 +626,9 @@ type TaskHandlerConfig struct {
 	RunnerResources corev1.ResourceRequirements // limits for each job's runner container
 	// ServiceResources caps each job's service sidecars.
 	ServiceResources corev1.ResourceRequirements
+	// SeccompProfile is each job pod's seccomp profile type (empty =
+	// RuntimeDefault).
+	SeccompProfile corev1.SeccompProfileType
 }
 
 // makeTaskHandler returns a TaskHandler that executes workflow jobs as k8s Jobs.
@@ -842,6 +847,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			SnapshotPaths:    snapshotPaths,
 			RunnerResources:  cfg.RunnerResources,
 			ServiceResources: cfg.ServiceResources,
+			SeccompProfile:   cfg.SeccompProfile,
 		})
 		if err != nil {
 			slog.Error("failed to build k8s job", "error", err)
@@ -1032,9 +1038,20 @@ func convertServices(services map[string]*model.ContainerSpec) []k8s.ServiceSpec
 	return result
 }
 
-// isBuildKitImage returns true if the image looks like a BuildKit image.
+// isBuildKitImage reports whether image is Docker Hub's moby/buildkit, at
+// any tag or digest. Only that image gets the Unconfined seccomp exception
+// of applyBuildKitDefaults, so the match is exact: another registry or
+// repository whose name merely contains "moby/buildkit" does not qualify.
 func isBuildKitImage(image string) bool {
-	return strings.Contains(image, "moby/buildkit")
+	name, _, _ := strings.Cut(image, "@")
+	if i := strings.LastIndex(name, ":"); i > strings.LastIndex(name, "/") {
+		name = name[:i]
+	}
+	switch name {
+	case "moby/buildkit", "docker.io/moby/buildkit", "index.docker.io/moby/buildkit", "registry-1.docker.io/moby/buildkit":
+		return true
+	}
+	return false
 }
 
 // applyBuildKitDefaults sets the SecurityContext and command flags needed for

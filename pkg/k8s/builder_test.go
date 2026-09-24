@@ -627,3 +627,116 @@ func TestBuildJob_NoRunnerResourcesByDefault(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, job.Spec.Template.Spec.Containers[0].Resources.Limits)
 }
+
+// findContainer returns the named container or init container of the job.
+func findContainer(t *testing.T, job *batchv1.Job, name string) *corev1.Container {
+	t.Helper()
+	spec := &job.Spec.Template.Spec
+	for i := range spec.InitContainers {
+		if spec.InitContainers[i].Name == name {
+			return &spec.InitContainers[i]
+		}
+	}
+	for i := range spec.Containers {
+		if spec.Containers[i].Name == name {
+			return &spec.Containers[i]
+		}
+	}
+	t.Fatalf("container %q not found", name)
+	return nil
+}
+
+func TestBuildJob_PodSeccompRuntimeDefault(t *testing.T) {
+	// kubelet seccompDefault is off on gir, so an unset profile means
+	// Unconfined. The pod must ask for RuntimeDefault itself (#6).
+	job, err := BuildJob(JobConfig{TaskID: 1, JobName: "j", Namespace: "gitea", Image: "node:24-trixie"})
+	require.NoError(t, err)
+	psc := job.Spec.Template.Spec.SecurityContext
+	require.NotNil(t, psc)
+	require.NotNil(t, psc.SeccompProfile)
+	assert.Equal(t, corev1.SeccompProfileTypeRuntimeDefault, psc.SeccompProfile.Type)
+	// Containers inherit it: none of drawbar's own set a profile.
+	for _, name := range []string{"setup-shim", "state-agent", "runner"} {
+		c := findContainer(t, job, name)
+		if c.SecurityContext != nil {
+			assert.Nil(t, c.SecurityContext.SeccompProfile, "%s must inherit the pod profile", name)
+		}
+	}
+}
+
+func TestBuildJob_PodSeccompOptOut(t *testing.T) {
+	job, err := BuildJob(JobConfig{
+		TaskID: 1, JobName: "j", Namespace: "gitea", Image: "node:24-trixie",
+		SeccompProfile: corev1.SeccompProfileTypeUnconfined,
+	})
+	require.NoError(t, err)
+	psc := job.Spec.Template.Spec.SecurityContext
+	require.NotNil(t, psc)
+	require.NotNil(t, psc.SeccompProfile)
+	assert.Equal(t, corev1.SeccompProfileTypeUnconfined, psc.SeccompProfile.Type)
+}
+
+func TestBuildJob_BuildKitSidecarKeepsItsOverride(t *testing.T) {
+	// A container-level profile wins over the pod-level one, so the
+	// BuildKit sidecar's Unconfined survives the RuntimeDefault default.
+	job, err := BuildJob(JobConfig{
+		TaskID: 1, JobName: "j", Namespace: "gitea", Image: "node:24-trixie",
+		Services: []ServiceSpec{{
+			Name: "buildkit", Image: "moby/buildkit:rootless", Ports: []int32{1234},
+			SecurityContext: &corev1.SecurityContext{
+				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeUnconfined},
+			},
+		}},
+	})
+	require.NoError(t, err)
+	svc := findContainer(t, job, "svc-buildkit")
+	require.NotNil(t, svc.SecurityContext.SeccompProfile)
+	assert.Equal(t, corev1.SeccompProfileTypeUnconfined, svc.SecurityContext.SeccompProfile.Type)
+}
+
+func TestBuildJob_NoServiceAccountTokenOrServiceLinks(t *testing.T) {
+	job, err := BuildJob(JobConfig{TaskID: 1, JobName: "j", Namespace: "gitea", Image: "node:24-trixie"})
+	require.NoError(t, err)
+	spec := job.Spec.Template.Spec
+	require.NotNil(t, spec.AutomountServiceAccountToken)
+	assert.False(t, *spec.AutomountServiceAccountToken, "steps must not get a k8s API token")
+	require.NotNil(t, spec.EnableServiceLinks)
+	assert.False(t, *spec.EnableServiceLinks, "steps must not see *_SERVICE_HOST env for the namespace's Services")
+}
+
+func TestBuildJob_DrawbarHelpersRunNonRootReadOnly(t *testing.T) {
+	// setup-shim and state-agent run drawbar's own image (USER 1000) and
+	// write only to the shim/actions emptyDirs, so they need no root, no
+	// capabilities and no writable root filesystem.
+	job, err := BuildJob(JobConfig{TaskID: 1, JobName: "j", Namespace: "gitea", Image: "node:24-trixie"})
+	require.NoError(t, err)
+	for _, name := range []string{"setup-shim", "state-agent"} {
+		c := findContainer(t, job, name)
+		sc := c.SecurityContext
+		require.NotNil(t, sc, name)
+		assert.Equal(t, ptr.To(true), sc.RunAsNonRoot, name)
+		assert.Equal(t, ptr.To[int64](1000), sc.RunAsUser, name)
+		assert.Equal(t, ptr.To[int64](1000), sc.RunAsGroup, name)
+		assert.Equal(t, ptr.To(true), sc.ReadOnlyRootFilesystem, name)
+		assert.Equal(t, ptr.To(false), sc.AllowPrivilegeEscalation, name)
+		require.NotNil(t, sc.Capabilities, name)
+		assert.Equal(t, []corev1.Capability{"ALL"}, sc.Capabilities.Drop, name)
+		assert.Empty(t, sc.Capabilities.Add, name)
+	}
+	// The containers that run the job's image keep the userns cap set.
+	for _, name := range []string{"runner"} {
+		sc := findContainer(t, job, name).SecurityContext
+		assert.Nil(t, sc.RunAsNonRoot, name)
+		assert.Nil(t, sc.ReadOnlyRootFilesystem, name)
+	}
+}
+
+func TestBuildJob_StateStreamWritableByAnyRunnerUID(t *testing.T) {
+	// setup-shim creates state.jsonl as uid 1000; a runner image with a
+	// USER other than 0 or 1000 must still be able to append to it.
+	job, err := BuildJob(JobConfig{TaskID: 1, JobName: "j", Namespace: "gitea", Image: "node:24-trixie"})
+	require.NoError(t, err)
+	setup := findContainer(t, job, "setup-shim")
+	require.Len(t, setup.Args, 1)
+	assert.Contains(t, setup.Args[0], "chmod 666 /shim/state.jsonl")
+}

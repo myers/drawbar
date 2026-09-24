@@ -45,6 +45,13 @@ type RunnerConfig struct {
 	// it a workflow could run its load in a service container and step
 	// around job_resources.
 	ServiceResources JobResources `yaml:"service_resources"`
+	// SeccompProfile is the seccomp profile type of every job pod:
+	// RuntimeDefault (the default) or Unconfined. Unconfined is the
+	// operator's opt-out for a runner whose workflows need syscalls the
+	// runtime's default profile blocks (e.g. unshare for bwrap or rootless
+	// podman in a step). The BuildKit service sidecar keeps its own
+	// Unconfined profile either way.
+	SeccompProfile string `yaml:"seccomp_profile"`
 }
 
 // JobResources caps a container of every job pod: runner.job_resources the
@@ -143,8 +150,9 @@ func Default() *Config {
 			// is correct — but a timeout shorter than the h2 ReadIdleTimeout
 			// (~15s) would also short-circuit the transport-wedge detection.
 			// Match the Helm default of 30s.
-			FetchTimeout: 30 * time.Second,
-			Timeout:      3 * time.Hour,
+			FetchTimeout:   30 * time.Second,
+			Timeout:        3 * time.Hour,
+			SeccompProfile: "RuntimeDefault",
 		},
 		Cache: CacheConfig{
 			Enabled:      true,
@@ -216,6 +224,9 @@ func Load(path string) (*Config, error) {
 	if cfg.Runner.ShutdownTimeout == 0 {
 		cfg.Runner.ShutdownTimeout = computeShutdownTimeoutDefault(cfg.Runner.Timeout, cfg.Runner.FetchTimeout)
 	}
+	if cfg.Runner.SeccompProfile == "" {
+		cfg.Runner.SeccompProfile = defaults.Runner.SeccompProfile
+	}
 	if cfg.Log.Level == "" {
 		cfg.Log.Level = defaults.Log.Level
 	}
@@ -271,6 +282,12 @@ func (c *Config) Validate() error {
 	}
 	if _, err := c.Runner.ServiceResources.Requirements(); err != nil {
 		return fmt.Errorf("runner.service_resources: %w", err)
+	}
+	switch c.Runner.SeccompProfile {
+	case "RuntimeDefault", "Unconfined":
+		// valid
+	default:
+		return fmt.Errorf("runner.seccomp_profile must be RuntimeDefault or Unconfined (got %q)", c.Runner.SeccompProfile)
 	}
 
 	// Cache.
@@ -364,6 +381,9 @@ func (c *Config) applyEnvOverrides() {
 	}
 	if v := os.Getenv("RUNNER_SERVICE_EPHEMERAL_STORAGE"); v != "" {
 		c.Runner.ServiceResources.EphemeralStorage = v
+	}
+	if v := os.Getenv("RUNNER_SECCOMP_PROFILE"); v != "" {
+		c.Runner.SeccompProfile = v
 	}
 	if v := os.Getenv("RUNNER_SHUTDOWN_TIMEOUT"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
