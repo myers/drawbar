@@ -40,33 +40,108 @@ func TestHashCacheKey(t *testing.T) {
 
 func TestFindSnapshot_Miss(t *testing.T) {
 	m, _, _ := newTestManager()
-	snap, err := m.FindSnapshot(context.Background(), "myorg/myrepo", "some-key", nil)
+	snap, err := m.FindSnapshot(context.Background(), "myorg/myrepo", []string{"refs/heads/main"}, "some-key", nil)
 	require.NoError(t, err)
 	assert.Nil(t, snap)
 }
 
+// takeSnapshot writes a snapshot through SnapshotPVC (so it carries exactly
+// the labels a real job's snapshot would) and backdates it by age.
+func takeSnapshot(t *testing.T, m *Manager, name, repo, ref, key string, age time.Duration) {
+	t.Helper()
+	ctx := context.Background()
+	s, err := m.SnapshotPVC(ctx, "pvc-"+name, name, repo, ref, key)
+	require.NoError(t, err)
+	s.CreationTimestamp = metav1.Time{Time: time.Now().Add(-age)}
+	_, err = m.SnapshotClient.SnapshotV1().VolumeSnapshots(m.Namespace).Update(ctx, s, metav1.UpdateOptions{})
+	require.NoError(t, err)
+}
+
 func TestFindSnapshot_Hit(t *testing.T) {
+	m, _, _ := newTestManager()
+	takeSnapshot(t, m, "snap-1", "myorg/myrepo", "refs/heads/main", "my-cache-key", time.Hour)
+
+	snap, err := m.FindSnapshot(context.Background(), "myorg/myrepo", []string{"refs/heads/main"}, "my-cache-key", nil)
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	assert.Equal(t, "snap-1", snap.Name)
+}
+
+// A PR's snapshot must never be restored by main, by exact key or by prefix
+// (issue #3: a PR could otherwise poison main's build inputs).
+func TestFindSnapshot_MainNeverReadsPRSnapshot(t *testing.T) {
+	m, _, _ := newTestManager()
+	takeSnapshot(t, m, "snap-pr", "org/a", "refs/pull/7/head", "cargo-abc", time.Minute)
+
+	main := []string{"refs/heads/main"}
+	snap, err := m.FindSnapshot(context.Background(), "org/a", main, "cargo-abc", nil)
+	require.NoError(t, err)
+	assert.Nil(t, snap, "exact key must not cross refs")
+
+	snap, err = m.FindSnapshot(context.Background(), "org/a", main, "cargo-zzz", []string{"cargo-"})
+	require.NoError(t, err)
+	assert.Nil(t, snap, "restore-key prefix must not cross refs")
+}
+
+// A PR reads its own ref first, then its base branch.
+func TestFindSnapshot_PRFallsBackToBase(t *testing.T) {
+	m, _, _ := newTestManager()
+	takeSnapshot(t, m, "snap-main", "org/a", "refs/heads/main", "cargo-abc", time.Hour)
+	pr := []string{"refs/pull/7/head", "refs/heads/main"}
+
+	snap, err := m.FindSnapshot(context.Background(), "org/a", pr, "cargo-abc", nil)
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	assert.Equal(t, "snap-main", snap.Name)
+
+	// Once the PR has its own snapshot, it wins over main's even by prefix,
+	// although main's is an exact match: own ref is searched fully first.
+	takeSnapshot(t, m, "snap-pr", "org/a", "refs/pull/7/head", "cargo-old", 2*time.Hour)
+	snap, err = m.FindSnapshot(context.Background(), "org/a", pr, "cargo-abc", []string{"cargo-"})
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	assert.Equal(t, "snap-pr", snap.Name)
+}
+
+func TestFindSnapshot_OtherRepoInvisible(t *testing.T) {
+	m, _, _ := newTestManager()
+	// "org-a/b" and "org/a-b" sanitize to the same label value.
+	takeSnapshot(t, m, "snap-other", "org-a/b", "refs/heads/main", "k", time.Minute)
+
+	snap, err := m.FindSnapshot(context.Background(), "org/a-b", []string{"refs/heads/main"}, "k", []string{"k"})
+	require.NoError(t, err)
+	assert.Nil(t, snap)
+}
+
+// Snapshots taken before ref scoping have no ref label; nobody may restore them.
+func TestFindSnapshot_UnscopedLegacySnapshotIgnored(t *testing.T) {
 	m, _, snapClient := newTestManager()
 	ctx := context.Background()
-
-	// Create a snapshot with matching labels.
 	_, err := snapClient.SnapshotV1().VolumeSnapshots("test-ns").Create(ctx, &snapshotv1.VolumeSnapshot{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "snap-1",
+			Name:      "legacy",
 			Namespace: "test-ns",
 			Labels: map[string]string{
 				labelManagedBy:  managerName,
 				labelRepository: drawbark8s.SanitizeLabelValue("myorg/myrepo"),
 				labelCacheKey:   HashCacheKey("my-cache-key"),
 			},
+			Annotations: map[string]string{annotationKeyRaw: "my-cache-key"},
 		},
 	}, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	snap, err := m.FindSnapshot(ctx, "myorg/myrepo", "my-cache-key", nil)
+	snap, err := m.FindSnapshot(ctx, "myorg/myrepo", []string{"refs/heads/main"}, "my-cache-key", []string{"my-"})
 	require.NoError(t, err)
-	require.NotNil(t, snap)
-	assert.Equal(t, "snap-1", snap.Name)
+	assert.Nil(t, snap)
+}
+
+func TestFindSnapshot_NoRefsNoHit(t *testing.T) {
+	m, _, _ := newTestManager()
+	takeSnapshot(t, m, "snap-1", "org/a", "refs/heads/main", "k", time.Minute)
+	snap, err := m.FindSnapshot(context.Background(), "org/a", nil, "k", []string{"k"})
+	require.NoError(t, err)
+	assert.Nil(t, snap)
 }
 
 func TestCreatePVCFromSnapshot(t *testing.T) {
@@ -163,13 +238,16 @@ func TestSnapshotPVC(t *testing.T) {
 	m, _, snapClient := newTestManager()
 	ctx := context.Background()
 
-	snap, err := m.SnapshotPVC(ctx, "workspace-42", "snap-42", "myorg/myrepo", "my-cache-key")
+	snap, err := m.SnapshotPVC(ctx, "workspace-42", "snap-42", "myorg/myrepo", "refs/heads/main", "my-cache-key")
 	require.NoError(t, err)
 	assert.Equal(t, "snap-42", snap.Name)
 	assert.Equal(t, managerName, snap.Labels[labelManagedBy])
 	assert.Equal(t, drawbark8s.SanitizeLabelValue("myorg/myrepo"), snap.Labels[labelRepository])
 	assert.Equal(t, HashCacheKey("my-cache-key"), snap.Labels[labelCacheKey])
 	assert.Equal(t, "my-cache-key", snap.Annotations[annotationKeyRaw])
+	assert.Equal(t, HashCacheKey("refs/heads/main"), snap.Labels[labelRef])
+	assert.Equal(t, "refs/heads/main", snap.Annotations[annotationRefRaw])
+	assert.Equal(t, "myorg/myrepo", snap.Annotations[annotationRepoRaw])
 
 	// Verify in fake client.
 	got, err := snapClient.SnapshotV1().VolumeSnapshots("test-ns").Get(ctx, "snap-42", metav1.GetOptions{})

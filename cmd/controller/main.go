@@ -756,6 +756,10 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		snapshotPVCName := ""
 		var snapshotCacheKey string
 		var snapshotPaths []string
+		// Snapshots are scoped like the artifact cache: restore from the
+		// job's own ref, then the PR base, then the default branch; write
+		// only under the job's own ref, so a PR never feeds main (issue #3).
+		snapScope := cacheScope(taskCtx)
 		if cfg.SnapshotManager != nil {
 			var restoreKeys []string
 			var extractErr error
@@ -765,10 +769,11 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 				reportFailure(ctx, cfg.ServerClient, task, fmt.Sprintf("Invalid cache path: %v", extractErr))
 				return
 			}
-			if snapshotCacheKey != "" && len(snapshotPaths) > 0 {
-				repository := taskCtx["repository"].GetStringValue()
+			if snapshotCacheKey != "" && len(snapshotPaths) > 0 && (snapScope.Repo == "" || snapScope.Ref == "") {
+				slog.Warn("no repository or ref in task context; snapshot cache disabled for this job", "task_id", task.GetId())
+			} else if snapshotCacheKey != "" && len(snapshotPaths) > 0 {
 				pvcName := fmt.Sprintf("cache-%d", task.GetId())
-				snap, err := cfg.SnapshotManager.FindSnapshot(ctx, repository, snapshotCacheKey, restoreKeys)
+				snap, err := cfg.SnapshotManager.FindSnapshot(ctx, snapScope.Repo, snapScope.ReadRefs, snapshotCacheKey, restoreKeys)
 				if err != nil {
 					slog.Warn("snapshot lookup failed", "error", err)
 				}
@@ -877,9 +882,8 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		// ZFS snapshot cache: snapshot on success, always delete PVC.
 		if snapshotPVCName != "" && cfg.SnapshotManager != nil {
 			if result == runnerv1.Result_RESULT_SUCCESS && snapshotCacheKey != "" {
-				repository := taskCtx["repository"].GetStringValue()
 				snapName := fmt.Sprintf("snap-%d", task.GetId())
-				if _, err := cfg.SnapshotManager.SnapshotPVC(ctx, snapshotPVCName, snapName, repository, snapshotCacheKey); err != nil {
+				if _, err := cfg.SnapshotManager.SnapshotPVC(ctx, snapshotPVCName, snapName, snapScope.Repo, snapScope.Ref, snapshotCacheKey); err != nil {
 					slog.Warn("failed to snapshot cache", "error", err)
 				} else {
 					if err := cfg.SnapshotManager.WaitForSnapshot(ctx, snapName); err != nil {

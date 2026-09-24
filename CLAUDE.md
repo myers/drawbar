@@ -91,7 +91,9 @@ confusion:
    storage); see `docs/superpowers/specs/2026-04-30-actions-cache-http-fetch-design.md`.
 
 2. **Workspace snapshot cache** (`pkg/snapshot`) — per-job PVCs created
-   from `VolumeSnapshot` objects, keyed by `(repo, cache-key)`. Designed
+   from `VolumeSnapshot` objects, keyed by `(repo, ref, cache-key)`; a job
+   restores from its own ref, then the PR base, then the default branch,
+   and writes only under its own ref. Designed
    for ZFS-backed CSI drivers where snapshot/clone is O(1). Bind-mounts
    declared paths (e.g. `target/`, `node_modules/`) into `/workspace`.
    Disabled by default; requires a snapshot-capable CSI driver.

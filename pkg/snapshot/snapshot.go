@@ -22,12 +22,24 @@ import (
 	"k8s.io/utils/ptr"
 )
 
+// Snapshots are scoped like the artifact cache (pkg/cache.Scope): a job
+// writes only under its own (repository, ref), and restores from a caller-
+// supplied, ordered list of refs — its own ref, then the PR base branch, then
+// the default branch. A pull request can therefore read main's snapshots, but
+// main never restores a snapshot a pull request wrote (issue #3).
+//
+// Labels narrow the list query; the raw repository and ref annotations are
+// checked exactly, since label values are sanitized or hashed and two
+// repositories can sanitize to the same label value.
 const (
-	labelManagedBy   = "app.kubernetes.io/managed-by"
-	labelRepository  = "drawbar.dev/repository"
-	labelCacheKey    = "drawbar.dev/cache-key"
-	annotationKeyRaw = "drawbar.dev/cache-key-raw"
-	managerName      = "drawbar"
+	labelManagedBy    = "app.kubernetes.io/managed-by"
+	labelRepository   = "drawbar.dev/repository"
+	labelRef          = "drawbar.dev/ref" // HashCacheKey(ref)
+	labelCacheKey     = "drawbar.dev/cache-key"
+	annotationKeyRaw  = "drawbar.dev/cache-key-raw"
+	annotationRepoRaw = "drawbar.dev/repository-raw"
+	annotationRefRaw  = "drawbar.dev/ref-raw"
+	managerName       = "drawbar"
 )
 
 // Manager handles workspace snapshot lifecycle.
@@ -48,100 +60,78 @@ func HashCacheKey(key string) string {
 	return fmt.Sprintf("%x", h[:16]) // 32 hex chars
 }
 
-// FindSnapshot looks up the most recent VolumeSnapshot matching a repo + cache key.
-// If no exact match, tries each restoreKey prefix in order (most recent snapshot
-// whose raw cache key starts with the prefix).
-func (m *Manager) FindSnapshot(ctx context.Context, repo, cacheKey string, restoreKeys []string) (*snapshotv1.VolumeSnapshot, error) {
-	// Try exact match first (fast — uses label selector on hashed key).
-	snap, err := m.findByExactKey(ctx, repo, cacheKey)
-	if err != nil {
-		return nil, err
+// FindSnapshot looks up the snapshot to restore for a job in repo whose
+// readable refs are readRefs, in priority order. For each ref in turn it
+// tries an exact cacheKey match, then each restoreKeys prefix in order; the
+// first hit wins, newest snapshot first within a match. Snapshots of other
+// refs, other repositories, or without ref scoping are never returned. An
+// empty repo or readRefs is always a miss.
+func (m *Manager) FindSnapshot(ctx context.Context, repo string, readRefs []string, cacheKey string, restoreKeys []string) (*snapshotv1.VolumeSnapshot, error) {
+	if repo == "" {
+		return nil, nil
 	}
-	if snap != nil {
-		slog.Info("snapshot cache hit (exact)", "snapshot", snap.Name, "key", cacheKey)
-		return snap, nil
-	}
-
-	// Try restore-keys prefix match (slower — lists all snapshots for the repo).
-	if len(restoreKeys) > 0 {
-		snap, matchedKey, err := m.findByPrefix(ctx, repo, restoreKeys)
+	for _, ref := range readRefs {
+		if ref == "" {
+			continue
+		}
+		items, err := m.listScope(ctx, repo, ref)
 		if err != nil {
 			return nil, err
 		}
-		if snap != nil {
-			slog.Info("snapshot cache hit (restore-key)", "snapshot", snap.Name,
-				"matched_prefix", matchedKey,
-				"original_key", snap.Annotations[annotationKeyRaw])
+		if snap := newestMatching(items, func(raw string) bool { return raw == cacheKey }); snap != nil {
+			slog.Info("snapshot cache hit (exact)", "snapshot", snap.Name, "key", cacheKey, "ref", ref)
 			return snap, nil
 		}
+		for _, prefix := range restoreKeys {
+			prefix = strings.TrimSpace(prefix)
+			if prefix == "" {
+				continue
+			}
+			if snap := newestMatching(items, func(raw string) bool { return strings.HasPrefix(raw, prefix) }); snap != nil {
+				slog.Info("snapshot cache hit (restore-key)", "snapshot", snap.Name,
+					"matched_prefix", prefix, "ref", ref,
+					"original_key", snap.Annotations[annotationKeyRaw])
+				return snap, nil
+			}
+		}
 	}
-
 	return nil, nil // cache miss
 }
 
-func (m *Manager) findByExactKey(ctx context.Context, repo, cacheKey string) (*snapshotv1.VolumeSnapshot, error) {
+// listScope returns the snapshots written under exactly (repo, ref).
+func (m *Manager) listScope(ctx context.Context, repo, ref string) ([]snapshotv1.VolumeSnapshot, error) {
 	selector := fmt.Sprintf("%s=%s,%s=%s,%s=%s",
 		labelManagedBy, managerName,
 		labelRepository, k8s.SanitizeLabelValue(repo),
-		labelCacheKey, HashCacheKey(cacheKey),
+		labelRef, HashCacheKey(ref),
 	)
-
 	list, err := m.SnapshotClient.SnapshotV1().VolumeSnapshots(m.Namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: selector,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("listing snapshots: %w", err)
 	}
-	return newestSnapshot(list.Items), nil
+	var out []snapshotv1.VolumeSnapshot
+	for _, s := range list.Items {
+		if s.Annotations[annotationRepoRaw] == repo && s.Annotations[annotationRefRaw] == ref {
+			out = append(out, s)
+		}
+	}
+	return out, nil
 }
 
-func (m *Manager) findByPrefix(ctx context.Context, repo string, prefixes []string) (*snapshotv1.VolumeSnapshot, string, error) {
-	// List all snapshots for this repo.
-	selector := fmt.Sprintf("%s=%s,%s=%s",
-		labelManagedBy, managerName,
-		labelRepository, k8s.SanitizeLabelValue(repo),
-	)
-
-	list, err := m.SnapshotClient.SnapshotV1().VolumeSnapshots(m.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: selector,
-	})
-	if err != nil {
-		return nil, "", fmt.Errorf("listing snapshots for prefix match: %w", err)
-	}
-
-	// Try each prefix in order (first match wins).
-	for _, prefix := range prefixes {
-		prefix = strings.TrimSpace(prefix)
-		if prefix == "" {
+// newestMatching returns the newest snapshot whose raw cache key satisfies match.
+func newestMatching(items []snapshotv1.VolumeSnapshot, match func(rawKey string) bool) *snapshotv1.VolumeSnapshot {
+	var best *snapshotv1.VolumeSnapshot
+	for i := range items {
+		if !match(items[i].Annotations[annotationKeyRaw]) {
 			continue
 		}
-		var best *snapshotv1.VolumeSnapshot
-		for i := range list.Items {
-			raw := list.Items[i].Annotations[annotationKeyRaw]
-			if strings.HasPrefix(raw, prefix) {
-				if best == nil || list.Items[i].CreationTimestamp.After(best.CreationTimestamp.Time) {
-					best = &list.Items[i]
-				}
-			}
-		}
-		if best != nil {
-			return best, prefix, nil
+		if best == nil || items[i].CreationTimestamp.After(best.CreationTimestamp.Time) {
+			best = &items[i]
 		}
 	}
-	return nil, "", nil
-}
-
-func newestSnapshot(items []snapshotv1.VolumeSnapshot) *snapshotv1.VolumeSnapshot {
-	if len(items) == 0 {
-		return nil
-	}
-	latest := &items[0]
-	for i := range items {
-		if items[i].CreationTimestamp.After(latest.CreationTimestamp.Time) {
-			latest = &items[i]
-		}
-	}
-	return latest
+	return best
 }
 
 // PVCOption configures optional fields on PVCs created by the Manager.
@@ -236,8 +226,12 @@ func (m *Manager) CreateEmptyPVC(ctx context.Context, pvcName string, opts ...PV
 	return created, nil
 }
 
-// SnapshotPVC creates a VolumeSnapshot of a workspace PVC and labels it for lookup.
-func (m *Manager) SnapshotPVC(ctx context.Context, pvcName, snapshotName, repo, cacheKey string) (*snapshotv1.VolumeSnapshot, error) {
+// SnapshotPVC creates a VolumeSnapshot of a workspace PVC and labels it for
+// lookup under (repo, ref) — the job's own ref, never a branch it merely reads.
+func (m *Manager) SnapshotPVC(ctx context.Context, pvcName, snapshotName, repo, ref, cacheKey string) (*snapshotv1.VolumeSnapshot, error) {
+	if repo == "" || ref == "" {
+		return nil, fmt.Errorf("snapshotting %s: repository and ref are required", pvcName)
+	}
 	snap := &snapshotv1.VolumeSnapshot{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      snapshotName,
@@ -245,10 +239,13 @@ func (m *Manager) SnapshotPVC(ctx context.Context, pvcName, snapshotName, repo, 
 			Labels: map[string]string{
 				labelManagedBy:  managerName,
 				labelRepository: k8s.SanitizeLabelValue(repo),
+				labelRef:        HashCacheKey(ref),
 				labelCacheKey:   HashCacheKey(cacheKey),
 			},
 			Annotations: map[string]string{
-				annotationKeyRaw: cacheKey,
+				annotationKeyRaw:  cacheKey,
+				annotationRepoRaw: repo,
+				annotationRefRaw:  ref,
 			},
 		},
 		Spec: snapshotv1.VolumeSnapshotSpec{
@@ -263,7 +260,7 @@ func (m *Manager) SnapshotPVC(ctx context.Context, pvcName, snapshotName, repo, 
 	if err != nil {
 		return nil, fmt.Errorf("creating snapshot of %s: %w", pvcName, err)
 	}
-	slog.Info("created workspace snapshot", "snapshot", snapshotName, "pvc", pvcName, "repo", repo)
+	slog.Info("created workspace snapshot", "snapshot", snapshotName, "pvc", pvcName, "repo", repo, "ref", ref)
 	return created, nil
 }
 
