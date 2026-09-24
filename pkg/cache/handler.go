@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,6 +30,10 @@ import (
 )
 
 const urlBase = "/_apis/artifactcache"
+
+// jobPrefix is where the per-job cache routes live: /cache/<token>/_apis/...
+// Every artifact-cache request must carry a token minted by RegisterJob.
+const jobPrefix = "/cache/:token"
 
 // Handler implements the GitHub Actions cache protocol backed by SQLite + filesystem.
 type Handler struct {
@@ -40,6 +46,9 @@ type Handler struct {
 	outboundIP string
 	gcing      atomic.Bool
 	gcAt       time.Time
+
+	jobs        sync.Map // token -> *job
+	maxJobBytes atomic.Int64
 }
 
 // StartHandler creates and starts a cache server on the given port.
@@ -81,14 +90,15 @@ func StartHandler(dir string, outboundIP string, port uint16) (*Handler, error) 
 		storage:    storage,
 		outboundIP: outboundIP,
 	}
+	h.maxJobBytes.Store(DefaultMaxJobBytes)
 
 	router := httprouter.New()
-	router.GET(urlBase+"/cache", h.middleware(h.find))
-	router.POST(urlBase+"/caches", h.middleware(h.reserve))
-	router.PATCH(urlBase+"/caches/:id", h.middleware(h.upload))
-	router.POST(urlBase+"/caches/:id", h.middleware(h.commit))
-	router.GET(urlBase+"/artifacts/:id", h.middleware(h.get))
-	router.POST(urlBase+"/clean", h.middleware(h.clean))
+	router.GET(jobPrefix+urlBase+"/cache", h.middleware(h.authed(h.find)))
+	router.POST(jobPrefix+urlBase+"/caches", h.middleware(h.authed(h.reserve)))
+	router.PATCH(jobPrefix+urlBase+"/caches/:id", h.middleware(h.authed(h.upload)))
+	router.POST(jobPrefix+urlBase+"/caches/:id", h.middleware(h.authed(h.commit)))
+	router.GET(jobPrefix+urlBase+"/artifacts/:id", h.middleware(h.authed(h.get)))
+	router.POST(jobPrefix+urlBase+"/clean", h.middleware(h.authed(h.clean)))
 	router.GET("/_apis/actions/:dir/tar", h.middleware(h.serveAction))
 	h.router = router
 
@@ -146,14 +156,14 @@ func (h *Handler) Close() error {
 }
 
 // GET /_apis/artifactcache/cache
-func (h *Handler) find(w http.ResponseWriter, r *http.Request, _ httprouter.Params) {
+func (h *Handler) find(w http.ResponseWriter, r *http.Request, params httprouter.Params, j *job) {
 	keys := strings.Split(r.URL.Query().Get("keys"), ",")
 	for i, key := range keys {
 		keys[i] = strings.ToLower(key)
 	}
 	version := r.URL.Query().Get("version")
 
-	cache, err := FindCache(h.db, keys, version)
+	cache, err := FindCache(h.db, j.scope.Repo, j.scope.ReadRefs, keys, version)
 	if err != nil {
 		h.responseJSON(w, r, 500, err)
 		return
@@ -174,13 +184,13 @@ func (h *Handler) find(w http.ResponseWriter, r *http.Request, _ httprouter.Para
 
 	h.responseJSON(w, r, 200, map[string]any{
 		"result":          "hit",
-		"archiveLocation": fmt.Sprintf("%s%s/artifacts/%d", h.ExternalURL(), urlBase, cache.ID),
+		"archiveLocation": fmt.Sprintf("%s_apis/artifactcache/artifacts/%d", h.jobURL(params.ByName("token")), cache.ID),
 		"cacheKey":        cache.Key,
 	})
 }
 
 // POST /_apis/artifactcache/caches
-func (h *Handler) reserve(w http.ResponseWriter, r *http.Request, _ httprouter.Params) {
+func (h *Handler) reserve(w http.ResponseWriter, r *http.Request, _ httprouter.Params, j *job) {
 	var req struct {
 		Key     string `json:"key"`
 		Version string `json:"version"`
@@ -192,7 +202,18 @@ func (h *Handler) reserve(w http.ResponseWriter, r *http.Request, _ httprouter.P
 	}
 	req.Key = strings.ToLower(req.Key)
 
+	if req.Size > h.maxJobBytes.Load()-j.written.Load() {
+		h.responseJSON(w, r, 400, fmt.Errorf("cache %q: size %d exceeds the job's remaining budget", req.Key, req.Size))
+		return
+	}
+	if j.nReserve.Add(1) > maxJobReservations {
+		h.responseJSON(w, r, 429, fmt.Errorf("cache %q: job reserved more than %d entries", req.Key, maxJobReservations))
+		return
+	}
+
 	cache := &Cache{
+		Repo:    j.scope.Repo,
+		Ref:     j.scope.Ref,
 		Key:     req.Key,
 		Version: req.Version,
 		Size:    req.Size,
@@ -205,16 +226,21 @@ func (h *Handler) reserve(w http.ResponseWriter, r *http.Request, _ httprouter.P
 		h.responseJSON(w, r, 500, err)
 		return
 	}
+	j.reserved.Store(cache.ID, struct{}{})
 	h.responseJSON(w, r, 200, map[string]any{
 		"cacheId": cache.ID,
 	})
 }
 
 // PATCH /_apis/artifactcache/caches/:id
-func (h *Handler) upload(w http.ResponseWriter, r *http.Request, params httprouter.Params) {
+func (h *Handler) upload(w http.ResponseWriter, r *http.Request, params httprouter.Params, j *job) {
 	id, err := strconv.ParseInt(params.ByName("id"), 10, 64)
 	if err != nil {
 		h.responseJSON(w, r, 400, err)
+		return
+	}
+	if _, ok := j.reserved.Load(id); !ok {
+		h.responseJSON(w, r, 404, fmt.Errorf("cache %d: not reserved by this job", id))
 		return
 	}
 
@@ -237,7 +263,19 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, params httprout
 		h.responseJSON(w, r, 400, err)
 		return
 	}
-	if err := h.storage.Write(uint64(cache.ID), start, r.Body); err != nil {
+	if start < 0 {
+		h.responseJSON(w, r, 400, fmt.Errorf("cache %d: negative offset %d", id, start))
+		return
+	}
+	// Charge the chunk against the job's budget as it streams in; one byte
+	// past the budget aborts the upload.
+	body := &budgetReader{r: r.Body, j: j, max: h.maxJobBytes.Load()}
+	if err := h.storage.Write(uint64(cache.ID), start, body); err != nil {
+		if errors.Is(err, errOverBudget) {
+			h.storage.Remove(uint64(cache.ID))
+			h.responseJSON(w, r, 413, fmt.Errorf("cache %d: %w", id, err))
+			return
+		}
 		h.responseJSON(w, r, 500, err)
 		return
 	}
@@ -246,10 +284,14 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, params httprout
 }
 
 // POST /_apis/artifactcache/caches/:id
-func (h *Handler) commit(w http.ResponseWriter, r *http.Request, params httprouter.Params) {
+func (h *Handler) commit(w http.ResponseWriter, r *http.Request, params httprouter.Params, j *job) {
 	id, err := strconv.ParseInt(params.ByName("id"), 10, 64)
 	if err != nil {
 		h.responseJSON(w, r, 400, err)
+		return
+	}
+	if _, ok := j.reserved.Load(id); !ok {
+		h.responseJSON(w, r, 404, fmt.Errorf("cache %d: not reserved by this job", id))
 		return
 	}
 
@@ -281,10 +323,20 @@ func (h *Handler) commit(w http.ResponseWriter, r *http.Request, params httprout
 }
 
 // GET /_apis/artifactcache/artifacts/:id
-func (h *Handler) get(w http.ResponseWriter, r *http.Request, params httprouter.Params) {
+func (h *Handler) get(w http.ResponseWriter, r *http.Request, params httprouter.Params, j *job) {
 	id, err := strconv.ParseInt(params.ByName("id"), 10, 64)
 	if err != nil {
 		h.responseJSON(w, r, 400, err)
+		return
+	}
+	cache, err := GetCache(h.db, id)
+	if err != nil {
+		h.responseJSON(w, r, 500, err)
+		return
+	}
+	// Out-of-scope and missing entries look the same, so ids can't be probed.
+	if cache == nil || !cache.Complete || !j.scope.canRead(cache) {
+		h.responseJSON(w, r, 404, fmt.Errorf("cache %d: not found", id))
 		return
 	}
 	TouchCache(h.db, id)
@@ -292,13 +344,47 @@ func (h *Handler) get(w http.ResponseWriter, r *http.Request, params httprouter.
 }
 
 // POST /_apis/artifactcache/clean
-func (h *Handler) clean(w http.ResponseWriter, _ *http.Request, _ httprouter.Params) {
+func (h *Handler) clean(w http.ResponseWriter, _ *http.Request, _ httprouter.Params, _ *job) {
 	h.responseJSON(w, nil, 200)
+}
+
+// scopedHandle is an artifact-cache handler that runs for an authenticated job.
+type scopedHandle func(http.ResponseWriter, *http.Request, httprouter.Params, *job)
+
+// authed resolves the :token path segment to a registered job, refusing the
+// request with 401 when there is none.
+func (h *Handler) authed(handler scopedHandle) httprouter.Handle {
+	return func(w http.ResponseWriter, r *http.Request, params httprouter.Params) {
+		j := h.lookupJob(params.ByName("token"))
+		if j == nil {
+			h.responseJSON(w, nil, 401, errors.New("unknown or expired cache token"))
+			return
+		}
+		handler(w, r, params, j)
+	}
+}
+
+var errOverBudget = errors.New("job cache upload budget exceeded")
+
+// budgetReader charges every byte read against j.written and fails once the
+// total passes max.
+type budgetReader struct {
+	r   io.Reader
+	j   *job
+	max int64
+}
+
+func (b *budgetReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if n > 0 && b.j.written.Add(int64(n)) > b.max {
+		return n, errOverBudget
+	}
+	return n, err
 }
 
 func (h *Handler) middleware(handler httprouter.Handle) httprouter.Handle {
 	return func(w http.ResponseWriter, r *http.Request, params httprouter.Params) {
-		slog.Debug("cache request", "method", r.Method, "uri", r.RequestURI)
+		slog.Debug("cache request", "method", r.Method, "path", redactToken(r.URL.Path))
 		handler(w, r, params)
 		go h.gcCache()
 	}
@@ -322,8 +408,16 @@ func (h *Handler) gcCache() {
 	}
 	h.gcAt = time.Now()
 
+	// Remove legacy entries written before caches were scoped to a repo
+	// and ref: no job can read them.
+	caches, _ := FindExpired(h.db, "repo = ''")
+	for _, c := range caches {
+		h.storage.Remove(uint64(c.ID))
+		_ = DeleteCache(h.db, c.ID)
+	}
+
 	// Remove incomplete caches older than keepTemp.
-	caches, _ := FindExpired(h.db,
+	caches, _ = FindExpired(h.db,
 		"used_at < ? AND complete = 0", time.Now().Add(-keepTemp).Unix())
 	for _, c := range caches {
 		h.storage.Remove(uint64(c.ID))
@@ -361,7 +455,7 @@ func (h *Handler) responseJSON(w http.ResponseWriter, r *http.Request, code int,
 		data, _ = json.Marshal(struct{}{})
 	} else if err, ok := v[0].(error); ok {
 		if r != nil {
-			slog.Error("cache error", "method", r.Method, "uri", r.RequestURI, "error", err)
+			slog.Error("cache error", "method", r.Method, "path", redactToken(r.URL.Path), "error", err)
 		}
 		data, _ = json.Marshal(map[string]any{"error": err.Error()})
 	} else {
@@ -369,6 +463,18 @@ func (h *Handler) responseJSON(w http.ResponseWriter, r *http.Request, code int,
 	}
 	w.WriteHeader(code)
 	_, _ = w.Write(data)
+}
+
+// redactToken hides the job token in a /cache/<token>/... path for logging.
+func redactToken(path string) string {
+	rest, ok := strings.CutPrefix(path, "/cache/")
+	if !ok {
+		return path
+	}
+	if _, tail, found := strings.Cut(rest, "/"); found {
+		return "/cache/***/" + tail
+	}
+	return "/cache/***"
 }
 
 func parseContentRange(s string) (int64, int64, error) {

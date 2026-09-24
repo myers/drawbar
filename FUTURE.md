@@ -2,34 +2,14 @@
 
 ## Per-Job Cache Isolation (Multi-Tenant Security)
 
-**Problem**: The HTTP cache server (`actions/cache` protocol) is currently open — any job pod that knows the URL can read/write any repo's cache entries. In a single-tenant setup (one org, trusted repos) this is fine. In a multi-tenant setup (untrusted repos sharing a runner), a malicious workflow in repo A could poison repo B's cache.
+Done (issue #2): every job gets `ACTIONS_CACHE_URL=http://<ip>:9300/cache/<token>/`
+with a random token the controller registers for the task's lifetime
+(`cache.Handler.RegisterJob`). Entries are tagged with repo and ref; a job
+restores from its own ref, then the PR base branch, then the default branch,
+and writes only under its own ref. Per-job byte budget: `cache.max_job_bytes`.
 
-**Solution**: Add a reverse proxy between job pods and the cache server that enforces per-repo isolation via HMAC authentication.
-
-### How It Would Work
-
-1. Runner generates a random HMAC secret on startup, stored in the k8s credentials Secret
-2. When a job starts, the controller creates a signed token: `HMAC(secret, repo + runNumber + timestamp)`
-3. Job gets a scoped cache URL: `http://cache:9300/{runID}/_apis/artifactcache/...`
-4. The proxy intercepts each request, looks up the run ID, injects repo identity headers, and validates the HMAC
-5. The cache server scopes all operations to that repo's namespace
-
-### What It Prevents
-
-- Job in repo A cannot read or write repo B's cache entries
-- Expired/replayed requests rejected via timestamp validation
-- PR branches get write isolation (can read main's cache, writes scoped to the PR ref)
-
-### Implementation Notes
-
-- ~200 lines: HTTP reverse proxy + HMAC validation + run registry
-- Must be clean-room (the Forgejo implementation is GPLv3, we're MIT)
-- The proxy is a `net/http/httputil.ReverseProxy` with a `Rewrite` func that injects auth headers
-- Run data stored in a `sync.Map` keyed by random run ID
-
-### When to Prioritize
-
-Only needed when running untrusted workflows from external contributors. Not needed for private repos or single-org deployments.
+Still open: `pull_request_target` jobs run with the base ref and so write to
+the base branch's scope, as on GitHub.
 
 ---
 

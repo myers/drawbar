@@ -81,6 +81,7 @@ func TestLoad_AllEnvOverrides(t *testing.T) {
 	t.Setenv("CACHE_DIR", "/data/cache")
 	t.Setenv("CACHE_PORT", "9400")
 	t.Setenv("CACHE_SERVICE_NAME", "cache-svc")
+	t.Setenv("CACHE_MAX_JOB_BYTES", "1048576")
 
 	cfg, err := Load("/nonexistent/config.yaml")
 	require.NoError(t, err)
@@ -99,6 +100,16 @@ func TestLoad_AllEnvOverrides(t *testing.T) {
 	assert.Equal(t, "/data/cache", cfg.Cache.Dir)
 	assert.Equal(t, uint16(9400), cfg.Cache.Port)
 	assert.Equal(t, "cache-svc", cfg.Cache.ServiceName)
+	assert.Equal(t, int64(1048576), cfg.Cache.MaxJobBytes)
+}
+
+func TestCacheMaxJobBytes_DefaultAndValidate(t *testing.T) {
+	assert.Equal(t, int64(10<<30), Default().Cache.MaxJobBytes)
+
+	cfg := Default()
+	cfg.Server.URL = "http://localhost:3000"
+	cfg.Cache.MaxJobBytes = -1
+	assert.ErrorContains(t, cfg.Validate(), "max_job_bytes")
 }
 
 func TestLoad_EnvOverrides_InvalidCapacity(t *testing.T) {

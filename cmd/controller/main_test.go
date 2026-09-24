@@ -6,11 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
+	"github.com/myers/drawbar/pkg/cache"
 	"github.com/myers/drawbar/pkg/config"
 	"github.com/myers/drawbar/pkg/labels"
 	"github.com/myers/drawbar/pkg/server"
@@ -841,6 +843,44 @@ func TestStartCacheServer(t *testing.T) {
 	assert.NotEmpty(t, handler.ExternalURL())
 	_, err = os.Stat(cacheDir)
 	assert.NoError(t, err)
+}
+
+func TestStartCacheServer_AppliesJobBudget(t *testing.T) {
+	handler, err := startCacheServer(config.CacheConfig{Enabled: true, Dir: t.TempDir(), MaxJobBytes: 1})
+	require.NoError(t, err)
+	defer handler.Close()
+
+	url, release := handler.RegisterJob(cache.NewScope("org/a", "refs/heads/main", "", ""))
+	defer release()
+	resp, err := http.Post(url+"_apis/artifactcache/caches", "application/json",
+		strings.NewReader(`{"key":"k","version":"v1","cacheSize":2}`))
+	require.NoError(t, err)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+}
+
+func TestCacheScope_FromTaskContext(t *testing.T) {
+	ev, err := structpb.NewStruct(map[string]any{
+		"repository": map[string]any{"default_branch": "main"},
+	})
+	require.NoError(t, err)
+	ctx := map[string]*structpb.Value{
+		"repository": structpb.NewStringValue("org/a"),
+		"ref":        structpb.NewStringValue("refs/pull/3/head"),
+		"base_ref":   structpb.NewStringValue("release"),
+		"event":      structpb.NewStructValue(ev),
+	}
+	s := cacheScope(ctx)
+	assert.Equal(t, "org/a", s.Repo)
+	assert.Equal(t, "refs/pull/3/head", s.Ref)
+	assert.Equal(t, []string{"refs/pull/3/head", "refs/heads/release", "refs/heads/main"}, s.ReadRefs)
+
+	// No event payload: the job still reads its own ref.
+	s = cacheScope(map[string]*structpb.Value{
+		"repository": structpb.NewStringValue("org/a"),
+		"ref":        structpb.NewStringValue("refs/heads/main"),
+	})
+	assert.Equal(t, []string{"refs/heads/main"}, s.ReadRefs)
 }
 
 // --- setupLogging / parseLabels ---

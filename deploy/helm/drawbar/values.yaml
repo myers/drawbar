@@ -38,6 +38,9 @@ cache:
   storage: 5Gi
   port: 9300
   dir: /cache
+  # Per-job artifact-cache upload budget in bytes (default 10 GiB). Each job
+  # gets its own cache token; uploads past this total are refused.
+  maxJobBytes: 10737418240
 
 snapshot:
   enabled: false

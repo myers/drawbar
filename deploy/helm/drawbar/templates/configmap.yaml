@@ -42,6 +42,7 @@ data:
       enabled: {{ .Values.cache.enabled }}
       dir: {{ .Values.cache.dir | quote }}
       port: {{ .Values.cache.port }}
+      max_job_bytes: {{ .Values.cache.maxJobBytes | int64 }}
     {{- if .Values.snapshot.enabled }}
     snapshot:
       enabled: true

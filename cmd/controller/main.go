@@ -570,7 +570,28 @@ func startCacheServer(cfg config.CacheConfig) (*cache.Handler, error) {
 	if err := os.MkdirAll(cfg.Dir, 0o755); err != nil {
 		return nil, fmt.Errorf("creating cache dir %s: %w", cfg.Dir, err)
 	}
-	return cache.StartHandler(cfg.Dir, "", cfg.Port)
+	h, err := cache.StartHandler(cfg.Dir, "", cfg.Port)
+	if err != nil {
+		return nil, err
+	}
+	h.SetMaxJobBytes(cfg.MaxJobBytes)
+	return h, nil
+}
+
+// cacheScope derives a job's artifact-cache scope from its task context: it
+// writes under its own repository and ref, and restores from that ref, then
+// the PR base branch, then the repository's default branch.
+func cacheScope(taskCtx map[string]*structpb.Value) cache.Scope {
+	defaultBranch := ""
+	if ev := taskCtx["event"].GetStructValue(); ev != nil {
+		defaultBranch = ev.GetFields()["repository"].GetStructValue().GetFields()["default_branch"].GetStringValue()
+	}
+	return cache.NewScope(
+		taskCtx["repository"].GetStringValue(),
+		taskCtx["ref"].GetStringValue(),
+		taskCtx["base_ref"].GetStringValue(),
+		defaultBranch,
+	)
 }
 
 // TaskHandlerConfig holds all dependencies for the task handler.
@@ -693,14 +714,22 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			baseEnv[k] = v
 		}
 
-		// Inject cache URL if cache is enabled.
+		// Inject a per-job cache URL if cache is enabled. The URL carries a
+		// random token that scopes the job to its repo and ref and is revoked
+		// when the task ends.
 		if cfg.CacheHandler != nil {
-			cacheURL := cfg.CacheHandler.ExternalURL()
-			baseEnv["ACTIONS_CACHE_URL"] = cacheURL
+			if scope := cacheScope(taskCtx); scope.Repo != "" && scope.Ref != "" {
+				cacheURL, releaseCache := cfg.CacheHandler.RegisterJob(scope)
+				defer releaseCache()
+				baseEnv["ACTIONS_CACHE_URL"] = cacheURL
+				rep.AddMask(cacheURL)
+				slog.Info("cache URL injected", "repo", scope.Repo, "ref", scope.Ref)
+			} else {
+				slog.Warn("no repository or ref in task context; artifact cache disabled for this job", "task_id", task.GetId())
+			}
 			if runtimeToken := taskCtx["gitea_runtime_token"].GetStringValue(); runtimeToken != "" {
 				baseEnv["ACTIONS_RUNTIME_TOKEN"] = runtimeToken
 			}
-			slog.Info("cache URL injected", "url", cacheURL)
 		}
 
 		// Apt-cacher-ng pass-through proxy. Only HTTP — apt-cacher-ng cannot

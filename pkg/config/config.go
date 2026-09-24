@@ -89,10 +89,11 @@ type JobSecret struct {
 }
 
 type CacheConfig struct {
-	Enabled     bool   `yaml:"enabled"`      // default: true
-	Dir         string `yaml:"dir"`          // cache storage directory, default: /cache
-	Port        uint16 `yaml:"port"`         // cache proxy listen port, default: 9300
-	ServiceName string `yaml:"service_name"` // k8s Service name for cache (set via CACHE_SERVICE_NAME)
+	Enabled     bool   `yaml:"enabled"`       // default: true
+	Dir         string `yaml:"dir"`           // cache storage directory, default: /cache
+	Port        uint16 `yaml:"port"`          // cache proxy listen port, default: 9300
+	ServiceName string `yaml:"service_name"`  // k8s Service name for cache (set via CACHE_SERVICE_NAME)
+	MaxJobBytes int64  `yaml:"max_job_bytes"` // per-job artifact-cache upload budget in bytes, default: 10 GiB
 }
 
 // SnapshotConfig controls ZFS-backed workspace caching via VolumeSnapshot CRD.
@@ -128,9 +129,10 @@ func Default() *Config {
 			Timeout:      3 * time.Hour,
 		},
 		Cache: CacheConfig{
-			Enabled: true,
-			Dir:     "/cache",
-			Port:    9300,
+			Enabled:     true,
+			Dir:         "/cache",
+			Port:        9300,
+			MaxJobBytes: 10 << 30,
 		},
 		Snapshot: SnapshotConfig{
 			Size:          "10Gi",
@@ -204,6 +206,9 @@ func Load(path string) (*Config, error) {
 	if cfg.Cache.Port == 0 {
 		cfg.Cache.Port = defaults.Cache.Port
 	}
+	if cfg.Cache.MaxJobBytes == 0 {
+		cfg.Cache.MaxJobBytes = defaults.Cache.MaxJobBytes
+	}
 
 	cfg.applyEnvOverrides()
 	return cfg, nil
@@ -246,6 +251,9 @@ func (c *Config) Validate() error {
 	// Cache.
 	if c.Cache.Enabled && c.Cache.Dir == "" {
 		return fmt.Errorf("cache.dir is required when cache is enabled")
+	}
+	if c.Cache.MaxJobBytes < 0 {
+		return fmt.Errorf("cache.max_job_bytes must not be negative, got %d", c.Cache.MaxJobBytes)
 	}
 
 	// Snapshot.
@@ -335,6 +343,11 @@ func (c *Config) applyEnvOverrides() {
 	}
 	if v := os.Getenv("CACHE_SERVICE_NAME"); v != "" {
 		c.Cache.ServiceName = v
+	}
+	if v := os.Getenv("CACHE_MAX_JOB_BYTES"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			c.Cache.MaxJobBytes = n
+		}
 	}
 	// Snapshot config.
 	if v := os.Getenv("SNAPSHOT_ENABLED"); v != "" {
