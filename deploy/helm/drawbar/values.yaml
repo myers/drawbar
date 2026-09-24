@@ -1,11 +1,29 @@
 image:
   repository: fj.monoloco.net/chaos-inc/drawbar
-  tag: latest
+  # Empty = the chart's appVersion, which CI sets to the image tag built from
+  # the same commit. Never "latest": a moving tag with IfNotPresent never
+  # redeploys and does not say what runs.
+  tag: ""
+  # sha256:... When set, the image is pulled as repository:tag@digest, so the
+  # tag is informational and the digest is what runs. The gir deployment
+  # (deploy/gir/) always sets it.
+  digest: ""
   pullPolicy: IfNotPresent
+
+# Pull secrets for the controller pod, e.g. [{name: forgejo-registry}].
+imagePullSecrets: []
+
+# Base name for every object (the Deployment itself, "<name>-cache",
+# "<name>-credentials", ...). Empty = "<release>-runner".
+fullnameOverride: ""
 
 server:
   url: ""
+  # Either registrationToken (the chart creates the Secret) or
+  # registrationSecret (an existing Secret with key "token", e.g. a
+  # SealedSecret managed elsewhere). registrationSecret wins if both are set.
   registrationToken: ""
+  registrationSecret: ""
   insecure: false
 
 runner:
@@ -18,6 +36,7 @@ runner:
   timeout: 30m
   shutdownTimeout: 60s   # drain budget on SIGTERM; chart sets terminationGracePeriodSeconds = shutdownTimeout + 5s
   gitCloneUrl: ""  # defaults to server.url
+  aptProxyUrl: ""  # injected into job pods as http_proxy, e.g. an apt-cacher-ng
   jobNamespace: ""  # defaults to release namespace
 
   # Caps on each job pod's runner container, where the steps run. Empty = no
@@ -36,6 +55,11 @@ runner:
 cache:
   enabled: true
   storage: 5Gi
+  storageClass: ""   # empty = the cluster default StorageClass
+  # Mount an existing PVC instead of creating one. Use it when something
+  # outside this chart owns the cache's data, so a rename or uninstall here
+  # can never delete it.
+  existingClaim: ""
   port: 9300
   dir: /cache
   # Per-job artifact-cache upload budget in bytes (default 10 GiB). Each job
@@ -58,6 +82,16 @@ serviceAccount:
 
 rbac:
   create: true
+
+# The image runs as numeric USER 1000; pinning it here keeps runAsNonRoot from
+# depending on the image silently, and fsGroup makes the cache PVC writable.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
 
 resources:
   requests:

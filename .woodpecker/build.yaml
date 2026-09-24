@@ -26,6 +26,15 @@ steps:
             target:
               file: /certs
 
+  # The gir deployment is rendered from the chart (deploy/gir/), so a chart
+  # or values change that breaks the render must fail before anything ships.
+  - name: check-manifests
+    image: alpine/helm:3.17.3
+    commands:
+      - helm lint deploy/helm/drawbar
+      - helm template drawbar deploy/helm/drawbar > /dev/null
+      - DRAWBAR_IMAGE_TAG=check DRAWBAR_IMAGE_DIGEST=sha256:0000000000000000000000000000000000000000000000000000000000000000 deploy/gir/render.sh
+
   - name: push-image
     image: moby/buildkit:buildx-stable-1
     environment:
@@ -53,6 +62,7 @@ steps:
           --frontend dockerfile.v0 \
           --local context=. \
           --local dockerfile=. \
+          --metadata-file build-metadata.json \
           --output type=image,name=fj.monoloco.net/${CI_REPO}:${CI_COMMIT_BRANCH}-${CI_PIPELINE_CREATED}-${CI_COMMIT_SHA:0:8},push=true
     when:
       - event: push
@@ -65,6 +75,34 @@ steps:
               file: /certs
           - name: forgejo-registry-creds
 
+  # Render the gir deployment with the image this pipeline just pushed,
+  # pinned by the digest buildctl reported, then publish it as the OCI
+  # artifact fluxing deploys: oci://fj.monoloco.net/chaos-inc/drawbar/manifests
+  # (:<short sha> and :latest). Same plugin and tagging as memories-rs.
+  - name: render-manifests
+    image: alpine/helm:3.17.3
+    commands:
+      - DRAWBAR_IMAGE_TAG=${CI_COMMIT_BRANCH}-${CI_PIPELINE_CREATED}-${CI_COMMIT_SHA:0:8} DRAWBAR_BUILD_METADATA=build-metadata.json deploy/gir/render.sh deploy/gir/out
+    when:
+      - event: push
+        branch: main
+
+  - name: push-manifests
+    image: fj.monoloco.net/myers/woodpecker-push-manifests:latest
+    environment:
+      PLUGIN_MANIFESTS_PATH: deploy/gir/out
+    commands:
+      - push-manifests
+    when:
+      - event: push
+        branch: main
+    backend_options:
+      kubernetes:
+        secrets:
+          - name: forgejo-registry-creds
+
+  # Pokes the drawbar Receiver. Before fluxing switched to the artifact it
+  # rescanned the ImageRepository; after, it reconciles the OCIRepository.
   - name: notify-flux
     image: fj.monoloco.net/myers/woodpecker-notify-flux:v1.0.4
     when:
@@ -98,7 +136,7 @@ steps:
             print "{\"auths\":{\"fj.monoloco.net\":{\"auth\":\"" auth "\"}}}"
           }
         ' /tmp/reg.env > ~/.config/helm/registry/config.json
-      - helm package deploy/helm/drawbar
+      - helm package deploy/helm/drawbar --app-version ${CI_COMMIT_BRANCH}-${CI_PIPELINE_CREATED}-${CI_COMMIT_SHA:0:8}
       - helm push drawbar-*.tgz oci://fj.monoloco.net/chaos-inc
     when:
       - event: push

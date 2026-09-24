@@ -20,16 +20,21 @@ spec:
     metadata:
       labels:
         app: drawbar
+      annotations:
+        # Roll the pod when the config changes; the ConfigMap keeps one name.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
       terminationGracePeriodSeconds: {{ include "drawbar.shutdownGraceSeconds" . }}
       serviceAccountName: {{ include "drawbar.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
-        runAsNonRoot: true
-        seccompProfile:
-          type: RuntimeDefault
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: controller
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: {{ include "drawbar.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --config=/config/config.yaml
@@ -37,12 +42,12 @@ spec:
             - --secret-name={{ include "drawbar.fullname" . }}-credentials
           env:
             - name: CONTROLLER_IMAGE
-              value: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
-            {{- if .Values.server.registrationToken }}
+              value: {{ include "drawbar.image" . | quote }}
+            {{- with include "drawbar.registrationSecretName" . }}
             - name: SERVER_REGISTRATION_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "drawbar.fullname" . }}-registration
+                  name: {{ . }}
                   key: token
             {{- end }}
             {{- if .Values.cache.enabled }}
@@ -91,5 +96,5 @@ spec:
         {{- if .Values.cache.enabled }}
         - name: cache
           persistentVolumeClaim:
-            claimName: {{ include "drawbar.fullname" . }}-cache
+            claimName: {{ include "drawbar.cacheClaimName" . }}
         {{- end }}

@@ -7,8 +7,42 @@
 {{- end }}
 
 {{- define "drawbar.fullname" -}}
+{{- if .Values.fullnameOverride }}
+{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
+{{- else }}
 {{- printf "%s-%s" .Release.Name "runner" | trunc 63 | trimSuffix "-" }}
 {{- end }}
+{{- end }}
+
+{{- /*
+The controller image, also injected into job pods as the setup-shim image.
+repository:tag, or repository:tag@digest when image.digest is set. The tag
+defaults to the chart's appVersion, which CI sets to the image built from the
+same commit.
+*/ -}}
+{{- define "drawbar.image" -}}
+{{- $tag := .Values.image.tag | default .Chart.AppVersion | toString -}}
+{{- if .Values.image.digest -}}
+{{- if not (hasPrefix "sha256:" .Values.image.digest) -}}
+{{- fail (printf "image.digest %q must start with sha256:" .Values.image.digest) -}}
+{{- end -}}
+{{- printf "%s:%s@%s" .Values.image.repository $tag .Values.image.digest -}}
+{{- else -}}
+{{- printf "%s:%s" .Values.image.repository $tag -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "drawbar.registrationSecretName" -}}
+{{- if .Values.server.registrationSecret -}}
+{{- .Values.server.registrationSecret -}}
+{{- else if .Values.server.registrationToken -}}
+{{- printf "%s-registration" (include "drawbar.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "drawbar.cacheClaimName" -}}
+{{- .Values.cache.existingClaim | default (printf "%s-cache" (include "drawbar.fullname" .)) -}}
+{{- end -}}
 
 {{- define "drawbar.jobNamespace" -}}
 {{- if .Values.runner.jobNamespace }}

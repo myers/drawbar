@@ -20,6 +20,9 @@ data:
       {{- if .Values.runner.gitCloneUrl }}
       git_clone_url: {{ .Values.runner.gitCloneUrl | quote }}
       {{- end }}
+      {{- if .Values.runner.aptProxyUrl }}
+      apt_proxy_url: {{ .Values.runner.aptProxyUrl | quote }}
+      {{- end }}
       {{- if .Values.runner.actionsUrl }}
       actions_url: {{ .Values.runner.actionsUrl | quote }}
       {{- end }}

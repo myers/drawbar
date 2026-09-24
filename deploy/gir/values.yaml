@@ -1,0 +1,75 @@
+# drawbar on gir: the chart values Flux deploys to namespace gitea.
+#
+# CI renders the chart with these values (deploy/gir/render.sh), bakes in the
+# image tag and digest it just pushed, and publishes the result as the OCI
+# artifact oci://fj.monoloco.net/chaos-inc/drawbar/manifests. fluxing pulls
+# that artifact, so this file is the deployment: change it here, not there.
+#
+# Kept in fluxing on purpose, not in the artifact:
+#   - drawbar-registration (SealedSecret) and forgejo-registry (reflected):
+#     secrets never ship in the artifact.
+#   - drawbar-cache (the PVC): data. An artifact-driven Kustomization prunes
+#     whatever the render stops emitting, so a rename here must not be able
+#     to delete it.
+#   - openebs-zfs-snapshot (VolumeSnapshotClass): cluster-scoped storage
+#     config, like the StorageClass it pairs with.
+#   - drawbar-credentials (Secret): written by the controller at registration,
+#     owned by nobody. Losing it means re-registering with a new token.
+
+# Existing object names on gir. The controller keeps its registration in
+# "<fullname>-credentials", so renaming this orphans the runner.
+fullnameOverride: drawbar
+
+image:
+  repository: fj.monoloco.net/chaos-inc/drawbar
+  # tag and digest are set by render.sh from the build.
+
+imagePullSecrets:
+  - name: forgejo-registry
+
+server:
+  url: https://gt.monoloco.net
+  registrationSecret: drawbar-registration
+
+runner:
+  name: k8s-runner
+  labels:
+    - "ubuntu-latest:docker://node:24-trixie"
+  capacity: 2
+  fetchInterval: 2s
+  fetchTimeout: 30s
+  timeout: 90m
+  # Explicit, and what the controller computed on its own before (min(90m,
+  # 10x30s) clamped to 5m). The chart makes terminationGracePeriodSeconds 305
+  # from it; the old manifest left the kubelet default of 30s, which SIGKILLed
+  # the drain before it could report or delete anything.
+  shutdownTimeout: 5m
+  gitCloneUrl: http://gitea.gitea.svc:3000
+  aptProxyUrl: http://apt-cache.gitea.svc:3142
+  # Caps each job's runner container. Uncapped, zarn's cold test step ran
+  # 64-wide and hung gir in direct reclaim (2026-09-23 00:29 UTC panic,
+  # ~/p/gir/2026-09-23-gir-panic-nixos.md). CPU matches woodpecker-jobs'
+  # LimitRange; memory keeps a runaway build's OOM inside its own cgroup.
+  jobResources:
+    cpu: "10"
+    memory: 32Gi
+
+cache:
+  enabled: true
+  dir: /cache
+  port: 9300
+  existingClaim: drawbar-cache
+
+snapshot:
+  enabled: true
+  class: openebs-zfs-snapshot
+  storageClass: zfs-nvme
+  size: 100Gi
+  retentionDays: 7
+
+log:
+  level: debug
+
+serviceAccount:
+  create: true
+  name: drawbar-runner

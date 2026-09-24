@@ -129,6 +129,13 @@ For a local end-to-end loop there is `hack/dev-env.sh`:
   is the source of truth for what is configurable (image, server URL,
   registration token, runner labels/capacity, cache, snapshot, jobSecrets,
   RBAC, resources).
+- `deploy/gir/` — the production deployment on gir: `values.yaml` for the
+  chart, and `render.sh`, which CI runs on every push to `main` to render it
+  with the just-pushed image pinned by digest. CI publishes the result as
+  `oci://fj.monoloco.net/chaos-inc/drawbar/manifests` (`:latest` and
+  `:<short sha>`), which Flux in fluxing deploys. Change gir's deployment
+  here, not in fluxing. Secrets, the cache PVC and the VolumeSnapshotClass
+  stay in fluxing (see the header of `values.yaml`).
 - `deploy/forgejo-test.yaml` and `deploy/gitea-test.yaml` — reference
   manifests for the forge side; the dev-env script uses them.
 

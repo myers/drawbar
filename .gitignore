@@ -34,3 +34,4 @@ Thumbs.db
 mitmproxy-ca-cert.crt
 /.claude
 /reference
+/deploy/gir/out/
