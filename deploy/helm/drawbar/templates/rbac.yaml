@@ -16,10 +16,17 @@ nothing else (drawbar#4). Before adding a verb, point at the call that needs it.
     pvcs list, delete     cmd/controller cleanupOrphanedCachePVCs, pkg/snapshot
     pvcs create           pkg/snapshot workspace PVCs (snapshot.enabled)
     volumesnapshots       pkg/snapshot create/get/list/delete (snapshot.enabled)
+    secrets create        pkg/k8s CreateJob, the per-task manifest Secret
+                          drawbar-manifest-<task> that keeps job secrets and
+                          tokens out of the pod spec (drawbar#7). create cannot
+                          be name-scoped. The Secret is owner-referenced to its
+                          Job, so the garbage collector deletes it and the
+                          controller needs no delete, get or update.
 
 Deliberately absent: pods/exec (the state stream is read from pods/log since
-bug 026), secrets in the job namespace (jobSecrets reach pods by reference;
-the kubelet reads them, not the controller), and watch (the controller polls).
+bug 026), any other verb on secrets in the job namespace (jobSecrets reach
+pods by reference; the kubelet reads them, not the controller), and watch
+(the controller polls).
 */}}
 # Role for credential storage in the controller namespace
 apiVersion: rbac.authorization.k8s.io/v1
@@ -68,6 +75,9 @@ rules:
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
     verbs: [{{ if .Values.snapshot.enabled }}"create", {{ end }}"list", "delete"]

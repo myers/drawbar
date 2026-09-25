@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/myers/drawbar/pkg/types"
@@ -54,11 +55,12 @@ func TestBuildJob_SingleContainer(t *testing.T) {
 	assert.Equal(t, []string{"/shim/entrypoint", "run", "/shim/manifest.json"}, containers[0].Command)
 	assert.Equal(t, "/workspace", containers[0].WorkingDir)
 
-	// Volumes: workspace + shim + actions.
-	require.Len(t, job.Spec.Template.Spec.Volumes, 3)
+	// Volumes: workspace + shim + actions + the manifest Secret.
+	require.Len(t, job.Spec.Template.Spec.Volumes, 4)
 	assert.Equal(t, "workspace", job.Spec.Template.Spec.Volumes[0].Name)
 	assert.Equal(t, "shim", job.Spec.Template.Spec.Volumes[1].Name)
 	assert.Equal(t, "actions", job.Spec.Template.Spec.Volumes[2].Name)
+	assert.Equal(t, "drawbar-manifest", job.Spec.Template.Spec.Volumes[3].Name)
 
 	// Job config.
 	assert.Equal(t, int32(0), *job.Spec.BackoffLimit)
@@ -155,18 +157,23 @@ func TestBuildJob_ActionsEmptyDirAndManifestActions(t *testing.T) {
 	}
 	assert.True(t, foundRunnerMount, "runner must mount /actions")
 
-	// Manifest JSON injected into setup-shim args must contain the Actions field.
-	require.NotEmpty(t, setupShim.Args, "setup-shim must have args (the heredoc shell)")
-	shellScript := setupShim.Args[0]
-	assert.Contains(t, shellScript, `"actions":[`)
-	assert.Contains(t, shellScript, "actions-checkout-v4")
-	assert.Contains(t, shellScript, "/_apis/actions/actions-checkout-v4/tar")
+	// The manifest (in its Secret) must contain the Actions field.
+	secret, err := BuildManifestSecret(cfg)
+	require.NoError(t, err)
+	manifest := string(secret.Data[ManifestKey])
+	assert.Contains(t, manifest, `"actions":[`)
+	assert.Contains(t, manifest, "actions-checkout-v4")
+	assert.Contains(t, manifest, "/_apis/actions/actions-checkout-v4/tar")
 
 	// Setup-shim must invoke `entrypoint setup`.
-	assert.Contains(t, shellScript, "/shim/entrypoint setup /shim/manifest.json")
+	require.NotEmpty(t, setupShim.Args, "setup-shim must have args (the setup shell)")
+	assert.Contains(t, setupShim.Args[0], "/shim/entrypoint setup /shim/manifest.json")
 }
 
-func TestBuildJob_ManifestInSetupShim(t *testing.T) {
+// The manifest carries secrets and tokens, so it must not be in the Job
+// spec. setup-shim mounts it from the task's Secret and copies it into /shim
+// (#7).
+func TestBuildJob_ManifestFromSecret(t *testing.T) {
 	cfg := JobConfig{
 		TaskID:          1,
 		Namespace:       "default",
@@ -175,18 +182,51 @@ func TestBuildJob_ManifestInSetupShim(t *testing.T) {
 		Steps: []types.StepSpec{
 			{ID: "hello", Name: "Hello", Script: "echo hi", Shell: "sh"},
 		},
-		BaseEnv: map[string]string{"FOO": "bar"},
+		BaseEnv:     map[string]string{"GITHUB_TOKEN": "tok-in-base-env"},
+		EvalContext: &types.EvalContext{Secrets: map[string]string{"S": "secret-in-context"}},
 	}
 
 	job, err := BuildJob(cfg)
 	require.NoError(t, err)
 
-	// The setup-shim init container should contain the manifest in its args.
-	setupShim := job.Spec.Template.Spec.InitContainers[0]
-	assert.Equal(t, "setup-shim", setupShim.Name)
+	jobJSON, err := json.Marshal(job)
+	require.NoError(t, err)
+	assert.NotContains(t, string(jobJSON), "tok-in-base-env")
+	assert.NotContains(t, string(jobJSON), "secret-in-context")
+	assert.NotContains(t, string(jobJSON), `"id":"hello"`)
+
+	// The pod mounts the task's manifest Secret, read-only, in setup-shim only.
+	var vol *corev1.Volume
+	for i := range job.Spec.Template.Spec.Volumes {
+		if job.Spec.Template.Spec.Volumes[i].Name == manifestVolume {
+			vol = &job.Spec.Template.Spec.Volumes[i]
+		}
+	}
+	require.NotNil(t, vol)
+	require.NotNil(t, vol.Secret)
+	assert.Equal(t, "drawbar-manifest-1", vol.Secret.SecretName)
+
+	setupShim := findContainer(t, job, "setup-shim")
+	assert.Contains(t, setupShim.VolumeMounts, corev1.VolumeMount{Name: manifestVolume, MountPath: manifestMountPath, ReadOnly: true})
 	require.Len(t, setupShim.Args, 1)
-	assert.Contains(t, setupShim.Args[0], `"id":"hello"`)
-	assert.Contains(t, setupShim.Args[0], `"FOO":"bar"`)
+	assert.Contains(t, setupShim.Args[0], "cp /drawbar-manifest/manifest.json /shim/manifest.json")
+	for _, name := range []string{"state-agent", "runner"} {
+		for _, m := range findContainer(t, job, name).VolumeMounts {
+			assert.NotEqual(t, manifestVolume, m.Name, "%s must not mount the manifest Secret", name)
+		}
+	}
+
+	secret, err := BuildManifestSecret(cfg)
+	require.NoError(t, err)
+	assert.Equal(t, "drawbar-manifest-1", secret.Name)
+	assert.Equal(t, "default", secret.Namespace)
+	assert.Equal(t, job.Labels, secret.Labels)
+	assert.True(t, *secret.Immutable)
+	var m types.Manifest
+	require.NoError(t, json.Unmarshal(secret.Data[ManifestKey], &m))
+	assert.Equal(t, "hello", m.Steps[0].ID)
+	assert.Equal(t, "tok-in-base-env", m.BaseEnv["GITHUB_TOKEN"])
+	assert.Equal(t, "secret-in-context", m.Context.Secrets["S"])
 }
 
 func TestBuildJob_Timeout(t *testing.T) {

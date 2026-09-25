@@ -829,7 +829,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			}
 		}
 
-		k8sJob, err := k8s.BuildJob(k8s.JobConfig{
+		jobCfg := k8s.JobConfig{
 			TaskID:           task.GetId(),
 			RunID:            runID,
 			JobName:          parsed.JobID,
@@ -848,7 +848,8 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			RunnerResources:  cfg.RunnerResources,
 			ServiceResources: cfg.ServiceResources,
 			SeccompProfile:   cfg.SeccompProfile,
-		})
+		}
+		k8sJob, err := k8s.BuildJob(jobCfg)
 		if err != nil {
 			slog.Error("failed to build k8s job", "error", err)
 			rep.AddLog(fmt.Sprintf("Failed to build k8s job: %v", err))
@@ -856,8 +857,17 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			return
 		}
 
-		// Create the Job.
-		created, err := cfg.K8sClient.BatchV1().Jobs(cfg.Namespace).Create(ctx, k8sJob, metav1.CreateOptions{})
+		// The manifest (secrets, tokens) goes in its own Secret, not the pod spec.
+		manifestSecret, err := k8s.BuildManifestSecret(jobCfg)
+		if err != nil {
+			slog.Error("failed to build manifest secret", "error", err)
+			rep.AddLog(fmt.Sprintf("Failed to build k8s job: %v", err))
+			rep.Close(ctx, runnerv1.Result_RESULT_FAILURE)
+			return
+		}
+
+		// Create the Job and its manifest Secret.
+		created, err := k8s.CreateJob(ctx, cfg.K8sClient, k8sJob, manifestSecret)
 		if err != nil {
 			slog.Error("failed to create k8s job", "error", err)
 			rep.AddLog(fmt.Sprintf("Failed to create k8s job: %v", err))

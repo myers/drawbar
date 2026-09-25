@@ -192,6 +192,57 @@ jobs:
 	fjs.mu.Unlock()
 }
 
+// TestMakeTaskHandler_SecretsStayOutOfJobSpec: the task's secrets and the
+// forge token reach the pod through the manifest Secret, and nothing in the
+// Job object carries them. Reading jobs or pods must not reveal them (#7).
+func TestMakeTaskHandler_SecretsStayOutOfJobSpec(t *testing.T) {
+	env := newHandlerTestEnv(t)
+	env.spawnPod("test-ns", 30)
+
+	const secretValue = "s3cr3t-value-for-issue-7"
+	const forgeToken = "forge-token-for-issue-7"
+	taskCtx := defaultTaskContext()
+	taskCtx.Fields["token"] = structpb.NewStringValue(forgeToken)
+	task := &runnerv1.Task{
+		Id: 30,
+		WorkflowPayload: []byte(`name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ secrets.MY_SECRET }}"
+`),
+		Context: taskCtx,
+		Secrets: map[string]string{"MY_SECRET": secretValue},
+	}
+
+	handler := makeTaskHandler(TaskHandlerConfig{
+		K8sClient:    env.k8sClient,
+		ServerClient: env.forgejoClient,
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
+		Timeout:      5 * time.Minute,
+		WatchConfig:  defaultWatchConfig(),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	handler(ctx, task)
+	env.assertResult(runnerv1.Result_RESULT_SUCCESS)
+
+	jobs, err := env.k8sClient.BatchV1().Jobs("test-ns").List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, jobs.Items, 1)
+	jobJSON, err := json.Marshal(jobs.Items[0])
+	require.NoError(t, err)
+	assert.NotContains(t, string(jobJSON), secretValue)
+	assert.NotContains(t, string(jobJSON), forgeToken)
+
+	manifest := manifestJSON(t, env, "test-ns", 30)
+	assert.Contains(t, manifest, secretValue)
+	assert.Contains(t, manifest, forgeToken)
+}
+
 func TestMakeTaskHandler_InvalidWorkflow(t *testing.T) {
 	fjs := &fakeForgejoServer{}
 	server := httptest.NewServer(fjs.serveMux("/api/actions"))
@@ -383,27 +434,16 @@ func defaultWatchConfig() k8s.WatchConfig {
 	}
 }
 
-// extractManifestJSON pulls the manifest body out of the setup-shim
-// container's heredoc-wrapped Args[0]. The shim command is
-// `cat > /shim/manifest.json << 'MANIFEST_<hex>'\n<json>\nMANIFEST_<hex>\nexec ...`
-// so we slice between the first newline after the opening delimiter and
-// the matching closing delimiter.
-func extractManifestJSON(t *testing.T, setupCmd string) string {
+// manifestJSON reads the manifest the handler stored in the task's manifest
+// Secret, owned by the Job it created (#7).
+func manifestJSON(t *testing.T, env *handlerTestEnv, ns string, taskID int64) string {
 	t.Helper()
-	const open = "<< '"
-	o := strings.Index(setupCmd, open)
-	require.GreaterOrEqual(t, o, 0, "no heredoc opener in setup cmd")
-	o += len(open)
-	end := strings.Index(setupCmd[o:], "'")
-	require.GreaterOrEqual(t, end, 0, "no closing quote on heredoc delimiter")
-	delim := setupCmd[o : o+end]
-	bodyStart := o + end + 1
-	nl := strings.Index(setupCmd[bodyStart:], "\n")
-	require.GreaterOrEqual(t, nl, 0, "no newline after heredoc opener")
-	bodyStart += nl + 1
-	closeIdx := strings.Index(setupCmd[bodyStart:], "\n"+delim)
-	require.GreaterOrEqual(t, closeIdx, 0, "no closing delimiter")
-	return setupCmd[bodyStart : bodyStart+closeIdx]
+	secret, err := env.k8sClient.CoreV1().Secrets(ns).Get(context.Background(), k8s.ManifestSecretName(taskID), metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Len(t, secret.OwnerReferences, 1)
+	assert.Equal(t, "Job", secret.OwnerReferences[0].Kind)
+	assert.Equal(t, fmt.Sprintf("drawbar-run-%d", taskID), secret.OwnerReferences[0].Name)
+	return string(secret.Data[k8s.ManifestKey])
 }
 
 // --- Action step (with pre-cached action) ---
@@ -464,16 +504,7 @@ jobs:
 	jobs, err := env.k8sClient.BatchV1().Jobs("test-ns").List(context.Background(), metav1.ListOptions{})
 	require.NoError(t, err)
 	require.NotEmpty(t, jobs.Items)
-	shimArgs := jobs.Items[0].Spec.Template.Spec.InitContainers
-	var shimContainer *corev1.Container
-	for i, c := range shimArgs {
-		if c.Name == "setup-shim" {
-			shimContainer = &shimArgs[i]
-			break
-		}
-	}
-	require.NotNil(t, shimContainer)
-	manifest := shimContainer.Args[0]
+	manifest := manifestJSON(t, env, "test-ns", 20)
 	// The manifest should contain "args":["node","/actions/..."] for the node action step.
 	assert.Contains(t, manifest, `"args":["node"`)
 	// And should NOT contain a non-empty "command" for the action step (Script mode).
@@ -544,22 +575,13 @@ jobs:
 	jobs, err := env.k8sClient.BatchV1().Jobs("test-ns").List(context.Background(), metav1.ListOptions{})
 	require.NoError(t, err)
 	require.NotEmpty(t, jobs.Items)
-	var shim *corev1.Container
-	for i, c := range jobs.Items[0].Spec.Template.Spec.InitContainers {
-		if c.Name == "setup-shim" {
-			shim = &jobs.Items[0].Spec.Template.Spec.InitContainers[i]
-			break
-		}
-	}
-	require.NotNil(t, shim)
 
-	manifestJSON := extractManifestJSON(t, shim.Args[0])
 	var m struct {
 		Steps []struct {
 			ID string `json:"id"`
 		} `json:"steps"`
 	}
-	require.NoError(t, json.Unmarshal([]byte(manifestJSON), &m))
+	require.NoError(t, json.Unmarshal([]byte(manifestJSON(t, env, "test-ns", 22)), &m))
 	require.Len(t, m.Steps, 4, "3 composite expansions + 1 trailing run")
 
 	// First workflow step expands to step-0, step-0-1, step-0-2.

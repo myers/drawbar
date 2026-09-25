@@ -1,9 +1,6 @@
 package k8s
 
 import (
-	"crypto/rand"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -153,24 +150,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		seccomp = corev1.SeccompProfileTypeRuntimeDefault
 	}
 
-	labels := map[string]string{
-		"app.kubernetes.io/managed-by": "drawbar",
-		"drawbar.dev/task-id":          fmt.Sprintf("%d", cfg.TaskID),
-	}
-	// run_id flows in from the forge runner protocol — Forgejo/Gitea ship a
-	// numeric string today, but a malformed/spoofed value would otherwise
-	// fail Job creation with `invalid label value`. Sanitize defensively;
-	// drop the label entirely if nothing usable remains.
-	if runID := SanitizeLabelValue(cfg.RunID); runID != "" {
-		labels["drawbar.dev/run-id"] = runID
-	}
-
-	// Build the manifest JSON.
-	manifest := buildManifest(cfg)
-	manifestJSON, err := json.Marshal(manifest)
-	if err != nil {
-		return nil, fmt.Errorf("marshaling manifest: %w", err)
-	}
+	labels := jobLabels(cfg)
 
 	// Volumes. Workspace and actions are always emptyDir; the actions emptyDir
 	// is populated at init time by the setup-shim subcommand fetching tarballs
@@ -185,6 +165,13 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		{Name: "workspace", VolumeSource: corev1.VolumeSource{EmptyDir: workspace}},
 		{Name: "shim", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(shimSizeLimit)}}},
 		{Name: "actions", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(actionsSizeLimit)}}},
+		// The manifest carries the task's secrets and tokens, so it lives in
+		// its own Secret (BuildManifestSecret), not in the pod spec (#7).
+		// 0444: setup-shim reads it as uid 1000 and there is no fsGroup.
+		{Name: manifestVolume, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+			SecretName:  ManifestSecretName(cfg.TaskID),
+			DefaultMode: ptr.To[int32](0o444),
+		}}},
 	}
 
 	// ZFS snapshot cache PVC — bind-mount declared paths into /workspace.
@@ -262,24 +249,16 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		controllerImage = "ghcr.io/myers/drawbar:latest"
 	}
 
-	// Generate a random heredoc delimiter to prevent injection if manifest
-	// JSON happens to contain the delimiter string on a line by itself.
-	delimBytes := make([]byte, 16)
-	if _, err := rand.Read(delimBytes); err != nil {
-		return nil, fmt.Errorf("generating heredoc delimiter: %w", err)
-	}
-	delimiter := "MANIFEST_" + hex.EncodeToString(delimBytes)
-
 	// `touch /shim/state.jsonl` so the state-agent sidecar can `os.Open`
 	// it without racing the runner container's first write. The file is
 	// guaranteed to exist for both subsequent containers. setup-shim runs
 	// as uid 1000; mode 0666 lets a runner image with any USER append.
-	setupCmd := fmt.Sprintf(
-		"cp /entrypoint /shim/entrypoint && chmod +x /shim/entrypoint && "+
-			"touch /shim/state.jsonl && chmod 666 /shim/state.jsonl && "+
-			"cat > /shim/manifest.json << '%s'\n%s\n%s\n"+
-			"exec /shim/entrypoint setup /shim/manifest.json",
-		delimiter, string(manifestJSON), delimiter)
+	// The manifest is copied out of its Secret volume into /shim, where the
+	// runner reads it; the runner never mounts the Secret itself.
+	setupCmd := "cp /entrypoint /shim/entrypoint && chmod +x /shim/entrypoint && " +
+		"touch /shim/state.jsonl && chmod 666 /shim/state.jsonl && " +
+		"cp " + manifestMountPath + "/" + ManifestKey + " /shim/manifest.json && " +
+		"exec /shim/entrypoint setup /shim/manifest.json"
 
 	initContainers = append(initContainers, corev1.Container{
 		Name:            "setup-shim",
@@ -291,6 +270,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: "shim", MountPath: "/shim"},
 			{Name: "actions", MountPath: "/actions"},
+			{Name: manifestVolume, MountPath: manifestMountPath, ReadOnly: true},
 		},
 	})
 
@@ -404,6 +384,22 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 	}
 
 	return job, nil
+}
+
+// jobLabels are the labels on the Job, its pod and its manifest Secret.
+func jobLabels(cfg JobConfig) map[string]string {
+	labels := map[string]string{
+		"app.kubernetes.io/managed-by": "drawbar",
+		"drawbar.dev/task-id":          fmt.Sprintf("%d", cfg.TaskID),
+	}
+	// run_id flows in from the forge runner protocol — Forgejo/Gitea ship a
+	// numeric string today, but a malformed/spoofed value would otherwise
+	// fail Job creation with `invalid label value`. Sanitize defensively;
+	// drop the label entirely if nothing usable remains.
+	if runID := SanitizeLabelValue(cfg.RunID); runID != "" {
+		labels["drawbar.dev/run-id"] = runID
+	}
+	return labels
 }
 
 func buildManifest(cfg JobConfig) types.Manifest {
