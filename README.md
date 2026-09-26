@@ -231,6 +231,8 @@ jobs:
 | `log.level` | Log level (debug, info, warn, error) | `info` |
 | `resources` | Controller pod resource requests/limits | 100m CPU, 128Mi-256Mi memory |
 | `serviceAccount.create` | Create a ServiceAccount | `true` |
+| `jobServiceAccount.create` | Create the job pods' ServiceAccount (`<fullname>-job`, no pull secrets). With `false` and no `name`, job pods run as the namespace default and inherit its `imagePullSecrets` | `true` |
+| `jobServiceAccount.name` | Job pods' ServiceAccount name | `""` |
 | `rbac.create` | Create RBAC roles | `true` |
 
 #### Job Secrets
