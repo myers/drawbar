@@ -104,7 +104,7 @@ func StartHandler(dir string, outboundIP string, port uint16) (*Handler, error) 
 	router.POST(jobPrefix+urlBase+"/caches/:id", h.middleware(h.authed(h.commit)))
 	router.GET(jobPrefix+urlBase+"/artifacts/:id", h.middleware(h.authed(h.get)))
 	router.POST(jobPrefix+urlBase+"/clean", h.middleware(h.authed(h.clean)))
-	router.GET("/_apis/actions/:dir/tar", h.middleware(h.serveAction))
+	router.GET(jobPrefix+"/_apis/actions/:dir/tar", h.middleware(h.authedAction(h.serveAction)))
 	h.router = router
 
 	h.gcCache()
@@ -382,7 +382,29 @@ func (h *Handler) authed(handler scopedHandle) httprouter.Handle {
 			h.responseJSON(w, nil, 401, errors.New("unknown or expired cache token"))
 			return
 		}
+		if !j.hasScope() {
+			h.responseJSON(w, nil, 403, errors.New("job has no artifact cache scope"))
+			return
+		}
 		handler(w, r, params, j)
+	}
+}
+
+// authedAction admits a request for an action source only from a job it
+// was resolved for: action sources can be private repos fetched with some
+// job's token, so no other job may read them (#9).
+func (h *Handler) authedAction(handler httprouter.Handle) httprouter.Handle {
+	return func(w http.ResponseWriter, r *http.Request, params httprouter.Params) {
+		j := h.lookupJob(params.ByName("token"))
+		if j == nil {
+			http.Error(w, "unknown or expired cache token", http.StatusUnauthorized)
+			return
+		}
+		if !j.actions[params.ByName("dir")] {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		handler(w, r, params)
 	}
 }
 
@@ -508,7 +530,7 @@ func parseContentRange(s string) (int64, int64, error) {
 	return start, stop, nil
 }
 
-// GET /_apis/actions/:dir/tar
+// GET /cache/:token/_apis/actions/:dir/tar
 func (h *Handler) serveAction(w http.ResponseWriter, r *http.Request, params httprouter.Params) {
 	dir := params.ByName("dir")
 	if !isSafeActionDir(dir) {

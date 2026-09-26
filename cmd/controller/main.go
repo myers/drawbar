@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	_ "net/http/pprof" // registers /debug/pprof/* on http.DefaultServeMux; we mount it explicitly below
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -193,6 +194,11 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 
 	// Set up action repo cache.
 	actionCache := actions.NewActionCache(cfg.Cache.Dir)
+	actionCache.SetPolicy(actionPolicy(cfg))
+	slog.Info("action source policy",
+		"allowed_hosts", cfg.Runner.ActionsAllowedHosts,
+		"require_sha", cfg.Runner.ActionsRequireSHA,
+		"refresh_interval", cfg.Runner.ActionsRefreshInterval)
 
 	// Set up snapshot manager if enabled.
 	var snapMgr *snapshot.Manager
@@ -597,6 +603,23 @@ func startCacheServer(cfg config.CacheConfig) (*cache.Handler, error) {
 	return h, nil
 }
 
+// actionPolicy is the action source policy from the config. The forge's
+// own hosts (server.url, runner.git_clone_url) are the only ones a job's
+// token is sent to when fetching an action.
+func actionPolicy(cfg *config.Config) actions.Policy {
+	p := actions.Policy{
+		AllowedHosts: cfg.Runner.ActionsAllowedHosts,
+		RequireSHA:   cfg.Runner.ActionsRequireSHA,
+		RefreshAfter: cfg.Runner.ActionsRefreshInterval,
+	}
+	for _, raw := range []string{cfg.Server.URL, cfg.Runner.GitCloneURL} {
+		if u, err := url.Parse(raw); err == nil && u.Host != "" {
+			p.TokenHosts = append(p.TokenHosts, u.Host)
+		}
+	}
+	return p
+}
+
 // cacheScope derives a job's artifact-cache scope from its task context: it
 // writes under its own repository and ref, and restores from that ref, then
 // the PR base branch, then the repository's default branch.
@@ -611,6 +634,20 @@ func cacheScope(taskCtx map[string]*structpb.Value) cache.Scope {
 		taskCtx["base_ref"].GetStringValue(),
 		defaultBranch,
 	)
+}
+
+// logResolvedActions writes, at the top of the job's log, the source and
+// commit each action resolved to: tags and branches move, so the log is the
+// record of what code the job ran (#9).
+func logResolvedActions(rep *reporter.Reporter, metas []*actions.ActionMeta) {
+	seen := map[string]bool{}
+	for _, m := range metas {
+		if m == nil || m.Magic || m.Commit == "" || seen[m.Dir] {
+			continue
+		}
+		seen[m.Dir] = true
+		rep.AddLog(fmt.Sprintf("Action %s: %s at commit %s", m.Ref.String(), m.Source, m.Commit))
+	}
 }
 
 // TaskHandlerConfig holds all dependencies for the task handler.
@@ -714,6 +751,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		rep := reporter.New(cfg.ServerClient, task.GetId(), len(workflowSteps), 1*time.Second)
 		rep.SetSecrets(collectSecrets(task))
 		rep.RunDaemon(ctx)
+		logResolvedActions(rep, actionsToClone)
 
 		// Build k8s Job.
 		runID := ""
@@ -743,12 +781,28 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		// Inject a per-job cache URL if cache is enabled. The URL carries a
 		// random token that scopes the job to its repo and ref and is revoked
 		// when the task ends.
+		// The same token lets the job's setup-shim download the action
+		// sources resolved for it, and no others (#9).
+		var actionFetches []types.ActionFetch
 		if cfg.CacheHandler != nil {
-			if scope := cacheScope(taskCtx); scope.Repo != "" && scope.Ref != "" {
-				cacheURL, releaseCache := cfg.CacheHandler.RegisterJob(scope)
-				defer releaseCache()
+			var actionDirs []string
+			seen := map[string]bool{}
+			for _, m := range actionsToClone {
+				if m == nil || m.Dir == "" || m.Magic || seen[m.Dir] {
+					continue
+				}
+				seen[m.Dir] = true
+				actionDirs = append(actionDirs, m.Dir)
+			}
+			scope := cacheScope(taskCtx)
+			cacheURL, releaseCache := cfg.CacheHandler.RegisterJob(scope, actionDirs...)
+			defer releaseCache()
+			rep.AddMask(cacheURL)
+			for _, dir := range actionDirs {
+				actionFetches = append(actionFetches, types.ActionFetch{Dir: dir, URL: cache.ActionURL(cacheURL, dir)})
+			}
+			if scope.Repo != "" && scope.Ref != "" {
 				baseEnv["ACTIONS_CACHE_URL"] = cacheURL
-				rep.AddMask(cacheURL)
 				slog.Info("cache URL injected", "repo", scope.Repo, "ref", scope.Ref)
 			} else {
 				slog.Warn("no repository or ref in task context; artifact cache disabled for this job", "task_id", task.GetId())
@@ -819,23 +873,6 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 					slog.Info("snapshot cache PVC ready", "pvc", pvcName, "paths", snapshotPaths,
 						"restored", snap != nil)
 				}
-			}
-		}
-
-		// Build ActionFetch list for setup-shim from the resolved actions.
-		var actionFetches []types.ActionFetch
-		if cfg.CacheHandler != nil {
-			cacheBase := cfg.CacheHandler.ExternalURL()
-			seen := map[string]bool{}
-			for _, m := range actionsToClone {
-				if m == nil || m.Dir == "" || m.Magic || seen[m.Dir] {
-					continue
-				}
-				seen[m.Dir] = true
-				actionFetches = append(actionFetches, types.ActionFetch{
-					Dir: m.Dir,
-					URL: fmt.Sprintf("%s/_apis/actions/%s/tar", strings.TrimRight(cacheBase, "/"), m.Dir),
-				})
 			}
 		}
 

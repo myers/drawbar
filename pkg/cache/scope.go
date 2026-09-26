@@ -67,20 +67,39 @@ type job struct {
 	written  atomic.Int64 // bytes uploaded so far, charged against the budget
 	reserved sync.Map     // cache id (int64) -> struct{}: entries this job may upload/commit
 	nReserve atomic.Int64
+	actions  map[string]bool // action source dirs this job may download
 }
 
-// RegisterJob admits a job to the cache under scope. It returns the job's
+// hasScope reports whether the job may use the artifact cache at all: a
+// job registered without a repository or ref only fetches its actions.
+func (j *job) hasScope() bool {
+	return j.scope.Repo != "" && j.scope.Ref != ""
+}
+
+// RegisterJob admits a job to the cache under scope, and lets it download
+// the action sources in actionDirs (see ActionURL). It returns the job's
 // ACTIONS_CACHE_URL — a base URL carrying a fresh random token, ending in
 // "/" as @actions/cache expects — and a release func to call when the job
-// ends, after which the token is refused.
-func (h *Handler) RegisterJob(scope Scope) (string, func()) {
+// ends, after which the token is refused. A scope without a repository or
+// ref gets no artifact cache, only its actions.
+func (h *Handler) RegisterJob(scope Scope, actionDirs ...string) (string, func()) {
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		panic("crypto/rand: " + err.Error())
 	}
 	token := hex.EncodeToString(b[:])
-	h.jobs.Store(token, &job{scope: scope})
+	j := &job{scope: scope, actions: map[string]bool{}}
+	for _, d := range actionDirs {
+		j.actions[d] = true
+	}
+	h.jobs.Store(token, j)
 	return h.jobURL(token), func() { h.jobs.Delete(token) }
+}
+
+// ActionURL is where the job holding jobURL (from RegisterJob) downloads
+// the action source in dir, as a tar.
+func ActionURL(jobURL, dir string) string {
+	return strings.TrimRight(jobURL, "/") + "/_apis/actions/" + dir + "/tar"
 }
 
 func (h *Handler) jobURL(token string) string {

@@ -220,6 +220,9 @@ jobs:
 | `runner.gitCloneUrl` | Override URL for git clone | (uses `server.url`) |
 | `runner.jobNamespace` | Namespace for job pods | (release namespace) |
 | `runner.jobSecrets` | K8s Secrets to mount into job pods | `[]` |
+| `runner.actionsAllowedHosts` | The only hosts `uses:` actions may be fetched from (e.g. `[github.com]`); empty allows any http(s) host. Other schemes are always refused | `[]` |
+| `runner.actionsRequireSha` | Refuse actions not pinned to a full commit SHA | `false` |
+| `runner.actionsRefreshInterval` | How long a tag or branch of an action is reused before it is fetched again (commit SHAs are kept forever) | `1h` |
 | `cache.enabled` | Enable action cache server | `true` |
 | `cache.storage` | PVC size for cache | `5Gi` |
 | `cache.port` | Cache proxy port | `9300` |
@@ -260,6 +263,9 @@ All config values can be overridden with environment variables:
 | `RUNNER_EPHEMERAL` | `runner.ephemeral` |
 | `RUNNER_GIT_CLONE_URL` | `runner.git_clone_url` |
 | `RUNNER_ACTIONS_URL` | `runner.actions_url` |
+| `RUNNER_ACTIONS_ALLOWED_HOSTS` | `runner.actions_allowed_hosts` (comma-separated) |
+| `RUNNER_ACTIONS_REQUIRE_SHA` | `runner.actions_require_sha` |
+| `RUNNER_ACTIONS_REFRESH_INTERVAL` | `runner.actions_refresh_interval` |
 | `CONTROLLER_IMAGE` | `runner.controller_image` |
 | `CACHE_ENABLED` | `cache.enabled` |
 | `CACHE_DIR` | `cache.dir` |

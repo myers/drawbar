@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -29,8 +30,8 @@ runs:
 `,
 	})
 
-	cacheDir := t.TempDir()
-	cache := NewActionCache(cacheDir)
+	cache := newLocalCache(t)
+	cacheDir := cache.Dir()
 
 	ref := &ActionRef{Org: org, Repo: repo, Ref: "main"}
 
@@ -41,15 +42,25 @@ runs:
 	assert.Equal(t, "test-action", meta.Action.Name)
 	assert.Equal(t, "index.js", meta.Action.Runs.Main)
 
-	// Verify cache dir exists.
-	cachedPath := filepath.Join(cacheDir, "actions-repo-cache", ref.ActionDir())
-	_, err = os.Stat(filepath.Join(cachedPath, ".git"))
-	require.NoError(t, err, "cached .git dir should exist")
+	// The clone is stored under its commit, which the meta records.
+	require.True(t, IsCommitSHA(meta.Commit), "commit %q", meta.Commit)
+	assert.True(t, strings.HasSuffix(meta.Dir, "-"+meta.Commit[:12]), "dir %q", meta.Dir)
+	_, err = os.Stat(filepath.Join(cacheDir, "actions-repo-cache", meta.Dir, "action.yml"))
+	require.NoError(t, err, "cached clone should exist")
 
 	// Second load — uses cache (no clone).
 	meta2, err := cache.LoadAction(ref, baseDir, "")
 	require.NoError(t, err)
 	assert.Equal(t, "test-action", meta2.Action.Name)
+	assert.Equal(t, meta.Dir, meta2.Dir)
+}
+
+// newLocalCache is an ActionCache that may fetch from filesystem paths, as
+// the tests' repos are.
+func newLocalCache(t *testing.T) *ActionCache {
+	c := NewActionCache(t.TempDir())
+	c.SetPolicy(Policy{allowLocal: true})
+	return c
 }
 
 func TestLoadAction_PathTraversalRejected(t *testing.T) {
@@ -66,7 +77,7 @@ runs:
 `,
 	})
 
-	cache := NewActionCache(t.TempDir())
+	cache := newLocalCache(t)
 	ref := &ActionRef{Org: org, Repo: repo, Ref: "main"}
 
 	_, err := cache.LoadAction(ref, baseDir, "")
@@ -83,7 +94,7 @@ func TestLoadAction_MissingActionYml(t *testing.T) {
 		"README.md": "# Not an action",
 	})
 
-	cache := NewActionCache(t.TempDir())
+	cache := newLocalCache(t)
 	ref := &ActionRef{Org: org, Repo: repo, Ref: "main"}
 
 	_, err := cache.LoadAction(ref, baseDir, "")
@@ -153,7 +164,7 @@ runs:
 `,
 	})
 
-	cache := NewActionCache(t.TempDir())
+	cache := newLocalCache(t)
 	ref := &ActionRef{Org: "outer", Repo: "composite", Ref: "main"}
 	meta, err := cache.LoadAction(ref, baseDir, "")
 	require.NoError(t, err)
@@ -200,7 +211,7 @@ runs:
 `,
 	})
 
-	cache := NewActionCache(t.TempDir())
+	cache := newLocalCache(t)
 	ref := &ActionRef{Org: "cycle", Repo: "a", Ref: "main"}
 	meta, err := cache.LoadAction(ref, baseDir, "")
 	require.NoError(t, err)
@@ -252,7 +263,7 @@ runs:
 `,
 	})
 
-	cache := NewActionCache(t.TempDir())
+	cache := newLocalCache(t)
 	ref := &ActionRef{Org: "deep", Repo: "a", Ref: "main"}
 	meta, err := cache.LoadAction(ref, baseDir, "")
 	require.NoError(t, err)

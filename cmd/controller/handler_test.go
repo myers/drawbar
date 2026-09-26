@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +19,9 @@ import (
 	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
 	"code.gitea.io/actions-proto-go/runner/v1/runnerv1connect"
 	"connectrpc.com/connect"
+	"github.com/myers/drawbar/internal/gittest"
 	"github.com/myers/drawbar/pkg/actions"
+	"github.com/myers/drawbar/pkg/cache"
 	"github.com/myers/drawbar/pkg/k8s"
 	"github.com/myers/drawbar/pkg/labels"
 	forgeserver "github.com/myers/drawbar/pkg/server"
@@ -38,6 +41,7 @@ import (
 type fakeForgejoServer struct {
 	mu         sync.Mutex
 	logCalls   int
+	logLines   []string
 	taskCalls  int
 	lastResult runnerv1.Result
 }
@@ -50,6 +54,9 @@ func (f *fakeForgejoServer) serveMux(prefix string) *http.ServeMux {
 		func(_ context.Context, req *connect.Request[runnerv1.UpdateLogRequest]) (*connect.Response[runnerv1.UpdateLogResponse], error) {
 			f.mu.Lock()
 			f.logCalls++
+			for _, r := range req.Msg.Rows {
+				f.logLines = append(f.logLines, r.GetContent())
+			}
 			f.mu.Unlock()
 			ack := req.Msg.Index + int64(len(req.Msg.Rows))
 			return connect.NewResponse(&runnerv1.UpdateLogResponse{AckIndex: ack}), nil
@@ -488,7 +495,7 @@ jobs:
 		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
 		Namespace:    "test-ns",
 		Timeout:      5 * time.Minute,
-		ActionsURL:   baseDir,
+		ActionsURL:   gittest.Serve(t, baseDir).URL,
 		ActionCache:  actionCache,
 		WatchConfig:  defaultWatchConfig(),
 	})
@@ -509,6 +516,74 @@ jobs:
 	assert.Contains(t, manifest, `"args":["node"`)
 	// And should NOT contain a non-empty "command" for the action step (Script mode).
 	// The only "command" should be empty for the action step.
+}
+
+// TestMakeTaskHandler_ActionSourceIsJobScoped: the job log records the
+// commit each action resolved to, and the job downloads the action through
+// its own cache token, which dies with the task (#9).
+func TestMakeTaskHandler_ActionSourceIsJobScoped(t *testing.T) {
+	env := newHandlerTestEnv(t)
+	env.spawnPod("test-ns", 21)
+
+	cacheDir := t.TempDir()
+	cacheHandler, err := cache.StartHandler(cacheDir, "127.0.0.1", 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { cacheHandler.Close() })
+
+	baseDir, _, _ := setupActionRepo(t, "myorg", "my-action", map[string]string{
+		"action.yml": "name: my-action\nruns:\n  using: node20\n  main: index.js\n",
+	})
+	git := gittest.Serve(t, baseDir)
+
+	task := &runnerv1.Task{
+		Id: 21,
+		WorkflowPayload: []byte(`name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: myorg/my-action@main
+`),
+		Context: defaultTaskContext(),
+		Secrets: map[string]string{},
+	}
+	handler := makeTaskHandler(TaskHandlerConfig{
+		K8sClient:    env.k8sClient,
+		ServerClient: env.forgejoClient,
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
+		Timeout:      5 * time.Minute,
+		ActionsURL:   git.URL,
+		ActionCache:  actions.NewActionCache(cacheDir),
+		CacheHandler: cacheHandler,
+		WatchConfig:  defaultWatchConfig(),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	handler(ctx, task)
+	env.assertResult(runnerv1.Result_RESULT_SUCCESS)
+
+	var m struct {
+		Actions []struct {
+			Dir string `json:"dir"`
+			URL string `json:"url"`
+		} `json:"actions"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(manifestJSON(t, env, "test-ns", 21)), &m))
+	require.Len(t, m.Actions, 1)
+	a := m.Actions[0]
+	assert.Regexp(t, `^http://127\.0\.0\.1:\d+/cache/[0-9a-f]{64}/_apis/actions/`+a.Dir+`/tar$`, a.URL)
+
+	resp, err := http.Get(a.URL)
+	require.NoError(t, err)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode, "the token is revoked when the task ends")
+
+	env.fjs.mu.Lock()
+	logs := strings.Join(env.fjs.logLines, "\n")
+	env.fjs.mu.Unlock()
+	assert.Regexp(t, `Action myorg/my-action@main: `+regexp.QuoteMeta(git.URL)+`/myorg/my-action\.git at commit [0-9a-f]{40}`, logs)
 }
 
 // TestMakeTaskHandler_AutoStepIDIndexesByWorkflowPosition asserts that auto
@@ -563,7 +638,7 @@ jobs:
 		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
 		Namespace:    "test-ns",
 		Timeout:      5 * time.Minute,
-		ActionsURL:   baseDir,
+		ActionsURL:   gittest.Serve(t, baseDir).URL,
 		ActionCache:  actionCache,
 		WatchConfig:  defaultWatchConfig(),
 	})

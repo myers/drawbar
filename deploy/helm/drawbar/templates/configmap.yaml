@@ -26,6 +26,14 @@ data:
       {{- if .Values.runner.actionsUrl }}
       actions_url: {{ .Values.runner.actionsUrl | quote }}
       {{- end }}
+      {{- with .Values.runner.actionsAllowedHosts }}
+      actions_allowed_hosts:
+{{ toYaml . | indent 8 }}
+      {{- end }}
+      actions_require_sha: {{ .Values.runner.actionsRequireSha | default false }}
+      {{- if .Values.runner.actionsRefreshInterval }}
+      actions_refresh_interval: {{ .Values.runner.actionsRefreshInterval | quote }}
+      {{- end }}
       {{- range $key, $res := dict "job_resources" .Values.runner.jobResources "service_resources" .Values.runner.serviceResources }}
       {{- if and $res (or $res.cpu $res.memory $res.ephemeralStorage) }}
       {{ $key }}:

@@ -67,6 +67,16 @@ runner:
     memory: 8Gi
     ephemeralStorage: 20Gi
 
+  # Every chaos-inc workflow's `uses:` is a bare org/repo@tag, which gt's
+  # default actions URL resolves to github.com; gt itself is listed for our
+  # own actions. Tags stay allowed: requiring SHA pins would break them all
+  # (actions/checkout@v4, actions/upload-artifact@v3). (#9)
+  actionsAllowedHosts:
+    - github.com
+    - gt.monoloco.net
+  actionsRequireSha: false
+  actionsRefreshInterval: 1h
+
 cache:
   enabled: true
   dir: /cache

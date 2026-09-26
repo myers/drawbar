@@ -1,6 +1,8 @@
 package actions
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"hash/fnv"
 	"strings"
@@ -123,6 +125,53 @@ func (a *ActionRef) ActionDir() string {
 	h := fnv.New32a()
 	fmt.Fprintf(h, "%s/%s@%s", a.Org, a.Repo, a.Ref)
 	return fmt.Sprintf("%s-%08x", name, h.Sum32())
+}
+
+// IsCommitSHA reports whether ref is a full commit ID (40 hex digits, or 64
+// for a SHA-256 repository). Only a full commit ID pins an action: tags and
+// branches can be moved upstream, and git can't fetch an abbreviated ID.
+func IsCommitSHA(ref string) bool {
+	if len(ref) != 40 && len(ref) != 64 {
+		return false
+	}
+	for _, r := range ref {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// validateRef rejects a `uses:` ref that git would read as something other
+// than one tag, branch or commit: an option ("-..."), a refspec with a
+// destination ("a:b") or a pattern, or a name git's check-ref-format forbids.
+func validateRef(ref string) error {
+	if ref == "" || strings.HasPrefix(ref, "-") || strings.Contains(ref, "..") || strings.Contains(ref, "@{") {
+		return fmt.Errorf("invalid action ref %q", ref)
+	}
+	for _, r := range ref {
+		if r <= ' ' || r == 0x7f || strings.ContainsRune(":?*[\\^~", r) {
+			return fmt.Errorf("invalid action ref %q", ref)
+		}
+	}
+	return nil
+}
+
+// sourceKey names this action's clones in the action cache: the sanitized
+// org-repo-ref, for people reading the directory, then a hash of the clone
+// URL and ref. The hash covers the host, so `uses: https://evil.example/
+// actions/checkout@v4` can never land in (or be served as) the clone of
+// actions/checkout@v4 from the default host. It is SHA-256 rather than
+// ActionDir's FNV because a colliding URL would be exactly that attack.
+func (a *ActionRef) sourceKey(cloneURL string) string {
+	name := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '-'
+	}, fmt.Sprintf("%s-%s-%s", a.Org, a.Repo, a.Ref))
+	sum := sha256.Sum256([]byte(cloneURL + "@" + a.Ref))
+	return name + "-" + hex.EncodeToString(sum[:8])
 }
 
 // String returns a human-readable representation.

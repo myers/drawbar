@@ -532,3 +532,45 @@ func TestValidate_JobServiceAccount(t *testing.T) {
 		assert.ErrorContains(t, cfg.Validate(), "runner.job_service_account", "%q", bad)
 	}
 }
+
+func TestActionSourcePolicy(t *testing.T) {
+	d := Default().Runner
+	assert.Empty(t, d.ActionsAllowedHosts, "by default any http(s) host is allowed")
+	assert.False(t, d.ActionsRequireSHA)
+	assert.Equal(t, time.Hour, d.ActionsRefreshInterval)
+
+	tmp, err := os.CreateTemp("", "drawbar-cfg-*.yaml")
+	require.NoError(t, err)
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString("server:\n  url: https://example\nrunner:\n  labels: [\"x:docker://alpine\"]\n" +
+		"  actions_allowed_hosts: [github.com, \"gt.example:3000\"]\n  actions_require_sha: true\n  actions_refresh_interval: 15m\n")
+	require.NoError(t, err)
+	tmp.Close()
+	cfg, err := Load(tmp.Name())
+	require.NoError(t, err)
+	require.NoError(t, cfg.Validate())
+	assert.Equal(t, []string{"github.com", "gt.example:3000"}, cfg.Runner.ActionsAllowedHosts)
+	assert.True(t, cfg.Runner.ActionsRequireSHA)
+	assert.Equal(t, 15*time.Minute, cfg.Runner.ActionsRefreshInterval)
+
+	t.Setenv("RUNNER_ACTIONS_ALLOWED_HOSTS", "code.forgejo.org")
+	t.Setenv("RUNNER_ACTIONS_REQUIRE_SHA", "false")
+	t.Setenv("RUNNER_ACTIONS_REFRESH_INTERVAL", "2h")
+	cfg, err = Load(tmp.Name())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"code.forgejo.org"}, cfg.Runner.ActionsAllowedHosts)
+	assert.False(t, cfg.Runner.ActionsRequireSHA)
+	assert.Equal(t, 2*time.Hour, cfg.Runner.ActionsRefreshInterval)
+}
+
+func TestValidate_ActionSourcePolicy(t *testing.T) {
+	cfg := Default()
+	cfg.Server.URL = "http://localhost:3000"
+	for _, bad := range []string{"", "https://github.com", "github.com/actions", "u@github.com"} {
+		cfg.Runner.ActionsAllowedHosts = []string{bad}
+		assert.ErrorContains(t, cfg.Validate(), "runner.actions_allowed_hosts", "%q", bad)
+	}
+	cfg.Runner.ActionsAllowedHosts = nil
+	cfg.Runner.ActionsRefreshInterval = 30 * time.Second
+	assert.ErrorContains(t, cfg.Validate(), "runner.actions_refresh_interval")
+}

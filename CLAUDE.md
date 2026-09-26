@@ -82,10 +82,16 @@ drawbar has three independent caches. Mixing them up is a common source of
 confusion:
 
 1. **Actions source cache** — git clones of action repos themselves, e.g.
-   `actions/checkout@v4`. Lives at `cfg.Cache.Dir/actions-repo-cache/<dir>`,
-   mounted only by the controller pod. Job pods receive action contents
-   over HTTP from the cache server (`GET /_apis/actions/<dir>/tar`) into
-   a pod-local `actions` emptyDir. The fetch logic is the `entrypoint
+   `actions/checkout@v4`. Lives at `cfg.Cache.Dir/actions-repo-cache/`,
+   one immutable directory per (source URL, commit), mounted only by the
+   controller pod. A tag or branch is re-fetched after
+   `runner.actions_refresh_interval`, a commit SHA never; actions from the
+   forge's own host are fetched with the job's token for every job. The
+   operator policy (`runner.actions_allowed_hosts`,
+   `runner.actions_require_sha`, http(s) only) is `actions.Policy` (#9).
+   Job pods receive action contents over HTTP from the cache server
+   (`GET /cache/<job token>/_apis/actions/<dir>/tar`, only the dirs
+   resolved for that job) into a pod-local `actions` emptyDir. The fetch logic is the `entrypoint
    setup` subcommand, run as part of the `setup-shim` init container.
    The HTTP-fetch design fixes bug 001 (shared PVC didn't work on RWO
    storage); see `docs/superpowers/specs/2026-04-30-actions-cache-http-fetch-design.md`.

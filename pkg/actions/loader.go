@@ -1,13 +1,20 @@
 package actions
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/myers/drawbar/pkg/types"
 	"github.com/nektos/act/pkg/model"
@@ -19,12 +26,52 @@ type ActionMeta struct {
 	Action *model.Action
 	Dir    string // directory name in /actions volume
 	Magic  bool   // drawbar-internal action handled at job-build time (e.g. drawbar/cache)
+	// Source is the URL the action was fetched from, and Commit the commit
+	// its files are from. Both are empty for magic actions.
+	Source string
+	Commit string
 }
 
-// ActionCache is a filesystem cache of cloned action repos.
-// Once an action is cloned, it's reused across all builds.
+// DefaultRefreshAfter is how long a clone of a tag or branch is trusted
+// before LoadAction asks the upstream again what the ref points at.
+const DefaultRefreshAfter = time.Hour
+
+// fetchTimeout bounds one git fetch of an action.
+const fetchTimeout = 5 * time.Minute
+
+// Policy is the operator's say over where actions come from (#9).
+type Policy struct {
+	// AllowedHosts, when non-empty, lists the only hosts ("github.com",
+	// "gt.example.com:3000") actions may be fetched from, whether named in
+	// `uses:` or implied by the default actions URL. Empty allows any
+	// http(s) host.
+	AllowedHosts []string
+	// RequireSHA refuses any action not pinned to a full commit SHA.
+	RequireSHA bool
+	// RefreshAfter is how long a clone of a tag or branch is reused before
+	// the ref is fetched again (0 = DefaultRefreshAfter). A commit SHA's
+	// clone is reused forever: its contents can't change.
+	RefreshAfter time.Duration
+	// TokenHosts are the forge's own hosts. Only actions fetched from one
+	// of them get the job's token (so private actions work), and those are
+	// fetched afresh for every job, so a job never gets a private action
+	// through a clone some other job's token made.
+	TokenHosts []string
+	// allowLocal lets tests fetch from a filesystem path.
+	allowLocal bool
+}
+
+// ActionCache is a filesystem cache of fetched action repos, one directory
+// per (source, commit): <key>-<commit[:12]>, where key comes from
+// ActionRef.sourceKey. A directory is renamed into place complete and never
+// changes afterwards, so a job always gets the commit it was resolved to.
+// <key>.commit records the commit the ref resolved to last; its mtime is
+// when.
 type ActionCache struct {
-	dir string
+	dir    string
+	policy Policy
+	locks  sync.Map // key -> *sync.Mutex: one fetch per source at a time
+	now    func() time.Time
 }
 
 // NewActionCache creates an ActionCache rooted at dir.
@@ -33,7 +80,16 @@ func NewActionCache(dir string) *ActionCache {
 	if dir == "" {
 		dir = os.TempDir()
 	}
-	return &ActionCache{dir: dir}
+	return &ActionCache{dir: dir, now: time.Now}
+}
+
+// SetPolicy sets the action source policy. Call it before the first
+// LoadAction.
+func (c *ActionCache) SetPolicy(p Policy) {
+	if p.RefreshAfter <= 0 {
+		p.RefreshAfter = DefaultRefreshAfter
+	}
+	c.policy = p
 }
 
 // Dir returns the cache root directory.
@@ -51,43 +107,39 @@ var magicActions = map[string]bool{
 	"drawbar/cache": true,
 }
 
-// LoadAction loads an action's metadata. Clones the repo only on first use;
-// subsequent calls use the cached clone.
+// LoadAction resolves an action to a commit, fetching it unless the cache
+// already holds that commit, and loads its metadata.
+//
+// A commit SHA is fetched once and reused forever. A tag or branch is
+// reused for Policy.RefreshAfter, then fetched again, since upstream can
+// move it; if that fetch fails, the last commit is used and a warning
+// logged. An action from one of Policy.TokenHosts is fetched with token for
+// every call. The source must pass the Policy first.
 func (c *ActionCache) LoadAction(ref *ActionRef, defaultActionsURL, token string) (*ActionMeta, error) {
 	if magicActions[ref.Org+"/"+ref.Repo] {
 		return loadMagicAction(ref), nil
 	}
 	cloneURL := ref.CloneURL(defaultActionsURL)
-	dir := ref.ActionDir()
-	cacheDir := filepath.Join(c.dir, "actions-repo-cache")
+	useToken, err := c.checkSource(ref, cloneURL)
+	if err != nil {
+		return nil, fmt.Errorf("action %s: %w", ref.String(), err)
+	}
+	if !useToken {
+		token = ""
+	}
 
-	// Ensure cache directory exists.
+	cacheDir := filepath.Join(c.dir, "actions-repo-cache")
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return nil, fmt.Errorf("creating action cache dir: %w", err)
 	}
 
-	cachedPath := filepath.Join(cacheDir, dir)
-
-	// Check if already cached.
-	if _, err := os.Stat(filepath.Join(cachedPath, ".git")); err == nil {
-		slog.Info("using cached action", "action", ref.String(), "path", cachedPath)
-	} else {
-		// Clone fresh.
-		slog.Info("cloning action (first use)", "action", ref.String(), "clone_url", cloneURL)
-
-		// Remove any partial clone.
-		os.RemoveAll(cachedPath)
-
-		cmd := exec.Command("git", "clone", "--depth=1", "--branch="+ref.Ref,
-			"--", cloneURL, cachedPath)
-		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			os.RemoveAll(cachedPath) // clean up failed clone
-			return nil, fmt.Errorf("cloning action %s: %w\n%s", ref.String(), err, string(output))
-		}
-		slog.Info("action cached", "action", ref.String())
+	key := ref.sourceKey(cloneURL)
+	commit, err := c.resolve(cacheDir, key, ref, cloneURL, token)
+	if err != nil {
+		return nil, err
 	}
+	dir := commitDir(key, commit)
+	cachedPath := filepath.Join(cacheDir, dir)
 
 	// Determine the action.yml path (may be in a subdirectory).
 	actionDir := cachedPath
@@ -117,7 +169,213 @@ func (c *ActionCache) LoadAction(ref *ActionRef, defaultActionsURL, token string
 		Ref:    ref,
 		Action: action,
 		Dir:    dir,
+		Source: cloneURL,
+		Commit: commit,
 	}, nil
+}
+
+// checkSource applies the policy to an action about to be fetched from
+// cloneURL, and reports whether the job's token may be sent there.
+func (c *ActionCache) checkSource(ref *ActionRef, cloneURL string) (bool, error) {
+	if err := validateRef(ref.Ref); err != nil {
+		return false, err
+	}
+	if c.policy.RequireSHA && !IsCommitSHA(ref.Ref) {
+		return false, fmt.Errorf("this runner requires actions pinned to a full commit SHA, not %q", ref.Ref)
+	}
+	u, err := url.Parse(cloneURL)
+	if err != nil {
+		return false, fmt.Errorf("parsing action URL %q: %w", cloneURL, err)
+	}
+	if c.policy.allowLocal && u.Scheme == "" {
+		return false, nil
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false, fmt.Errorf("action URL %q: only http and https are allowed", cloneURL)
+	}
+	if u.Host == "" || u.User != nil {
+		return false, fmt.Errorf("action URL %q: want http(s)://host/org/repo, no credentials", cloneURL)
+	}
+	if len(c.policy.AllowedHosts) > 0 && !hostIn(u, c.policy.AllowedHosts) {
+		return false, fmt.Errorf("action host %q is not in runner.actions_allowed_hosts", u.Host)
+	}
+	return hostIn(u, c.policy.TokenHosts), nil
+}
+
+// hostIn reports whether u's host, with or without its port, is in hosts.
+func hostIn(u *url.URL, hosts []string) bool {
+	for _, h := range hosts {
+		if strings.EqualFold(h, u.Host) || strings.EqualFold(h, u.Hostname()) && u.Port() == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// commitDir is the directory holding key's clone at commit.
+func commitDir(key, commit string) string {
+	return key + "-" + commit[:12]
+}
+
+func (c *ActionCache) lock(key string) func() {
+	v, _ := c.locks.LoadOrStore(key, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// resolve returns the commit ref resolves to, making sure its clone is in
+// cacheDir.
+func (c *ActionCache) resolve(cacheDir, key string, ref *ActionRef, cloneURL, token string) (string, error) {
+	defer c.lock(key)()
+
+	pointer := filepath.Join(cacheDir, key+".commit")
+	cached := ""
+	var age time.Duration
+	if b, err := os.ReadFile(pointer); err == nil {
+		if id := strings.TrimSpace(string(b)); IsCommitSHA(id) {
+			if info, err := os.Stat(filepath.Join(cacheDir, commitDir(key, id))); err == nil && info.IsDir() {
+				cached = id
+				if st, err := os.Stat(pointer); err == nil {
+					age = c.now().Sub(st.ModTime())
+				}
+			}
+		}
+	}
+	if cached != "" && token == "" && (IsCommitSHA(ref.Ref) || age < c.policy.refreshAfter()) {
+		slog.Info("using cached action", "action", ref.String(), "source", cloneURL, "commit", cached)
+		return cached, nil
+	}
+
+	slog.Info("fetching action", "action", ref.String(), "source", cloneURL, "authenticated", token != "")
+	commit, err := c.fetch(cacheDir, key, cloneURL, ref.Ref, token)
+	if err != nil {
+		if cached != "" && token == "" {
+			slog.Warn("refreshing action failed; using the last commit it resolved to",
+				"action", ref.String(), "commit", cached, "age", age.Round(time.Second), "error", err)
+			return cached, nil
+		}
+		return "", fmt.Errorf("fetching action %s: %w", ref.String(), err)
+	}
+	if IsCommitSHA(ref.Ref) && !strings.EqualFold(commit, ref.Ref) {
+		return "", fmt.Errorf("fetching action %s: got commit %s", ref.String(), commit)
+	}
+	if err := writeFileAtomic(pointer, commit+"\n"); err != nil {
+		return "", fmt.Errorf("recording action commit: %w", err)
+	}
+	if cached != "" && cached != commit {
+		slog.Info("action ref moved upstream", "action", ref.String(), "from", cached, "to", commit)
+		pruneClones(cacheDir, key, commit, cached)
+	}
+	slog.Info("action fetched", "action", ref.String(), "source", cloneURL, "commit", commit)
+	return commit, nil
+}
+
+func (p Policy) refreshAfter() time.Duration {
+	if p.RefreshAfter <= 0 {
+		return DefaultRefreshAfter
+	}
+	return p.RefreshAfter
+}
+
+// fetch fetches ref from cloneURL into a fresh directory and renames it to
+// its commit's directory, unless that already exists. It works for commit
+// SHAs as well as tags and branches, which `git clone --branch` does not.
+func (c *ActionCache) fetch(cacheDir, key, cloneURL, ref, token string) (string, error) {
+	// Leftovers of a fetch that died; the key lock is held, so none is live.
+	if stale, _ := filepath.Glob(filepath.Join(cacheDir, key+".tmp-*")); len(stale) > 0 {
+		for _, d := range stale {
+			os.RemoveAll(d)
+		}
+	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", err
+	}
+	tmp := filepath.Join(cacheDir, key+".tmp-"+hex.EncodeToString(rnd[:]))
+	defer os.RemoveAll(tmp)
+
+	ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
+	defer cancel()
+	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if !c.policy.allowLocal {
+		env = append(env, "GIT_ALLOW_PROTOCOL=http:https")
+	}
+	if token != "" {
+		// Through the environment, not argv, so the token isn't in ps.
+		// No redirects: the header would follow them to another host.
+		basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+		env = append(env,
+			"GIT_CONFIG_COUNT=2",
+			"GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+basic,
+			"GIT_CONFIG_KEY_1=http.followRedirects", "GIT_CONFIG_VALUE_1=false",
+		)
+	}
+	git := func(args ...string) (string, error) {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("git %s: %w\n%s", args[0], err, out)
+		}
+		return strings.TrimSpace(string(out)), nil
+	}
+	if _, err := git("init", "-q", tmp); err != nil {
+		return "", err
+	}
+	if _, err := git("-C", tmp, "fetch", "-q", "--depth=1", "--no-tags", "--", cloneURL, ref); err != nil {
+		return "", err
+	}
+	if _, err := git("-C", tmp, "checkout", "-q", "--detach", "FETCH_HEAD"); err != nil {
+		return "", err
+	}
+	commit, err := git("-C", tmp, "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	if !IsCommitSHA(commit) {
+		return "", fmt.Errorf("unexpected commit id %q", commit)
+	}
+	commit = strings.ToLower(commit)
+
+	final := filepath.Join(cacheDir, commitDir(key, commit))
+	if _, err := os.Stat(final); err == nil {
+		return commit, nil // already have it; tmp is removed
+	}
+	if err := os.Rename(tmp, final); err != nil {
+		return "", fmt.Errorf("moving fetched action into place: %w", err)
+	}
+	return commit, nil
+}
+
+// pruneClones removes key's clones other than keep, which include the
+// current commit and the one it replaced: a job resolved just before the
+// ref moved may not have fetched its copy yet.
+func pruneClones(cacheDir, key string, keep ...string) {
+	dirs, _ := filepath.Glob(filepath.Join(cacheDir, key+"-*"))
+	for _, d := range dirs {
+		suffix := strings.TrimPrefix(filepath.Base(d), key+"-")
+		if len(suffix) != 12 {
+			continue
+		}
+		kept := false
+		for _, k := range keep {
+			if strings.HasPrefix(k, suffix) {
+				kept = true
+			}
+		}
+		if !kept {
+			os.RemoveAll(d)
+		}
+	}
+}
+
+func writeFileAtomic(path, content string) error {
+	tmp := path + ".new"
+	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // validatePath checks that a path doesn't escape its parent directory via traversal.

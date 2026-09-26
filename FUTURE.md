@@ -33,10 +33,8 @@ One-line change: set `hostUsers: false` in the job pod's `PodSecurityContext`. M
 
 ## Action Cache Expiration
 
-The controller caches cloned action repos on the PVC at `/cache/actions-repo-cache/`. Currently cached forever.
+Done in #9: tags and branches are re-fetched after `runner.actions_refresh_interval` (default 1h; tags move too), commit SHAs are kept forever, and each fetch lands in its own per-commit directory.
 
-- **Problem**: Actions pinned to branches (`@main`) serve stale code forever
-- **Solution**: TTL-based expiration (default: 7 days). Check clone age on each LoadAction call, re-clone if stale. Tags (`@v4`) could cache longer since they're immutable.
 - **Manual invalidation**: CLI command or API endpoint to flush the action cache
 
 ---

@@ -38,10 +38,22 @@ type RunnerConfig struct {
 	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
 	GitCloneURL     string        `yaml:"git_clone_url"`
 	ActionsURL      string        `yaml:"actions_url"`
-	ControllerImage string        `yaml:"controller_image"`
-	JobSecrets      []JobSecret   `yaml:"job_secrets"`
-	AptProxyURL     string        `yaml:"apt_proxy_url"` // injected as http_proxy into job pods
-	JobResources    JobResources  `yaml:"job_resources"`
+	// ActionsAllowedHosts, when set, are the only hosts ("github.com",
+	// "gt.example.com:3000") `uses:` actions may be fetched from, whether a
+	// workflow names the host or the default actions URL implies it. Empty
+	// allows any http(s) host. Other URL schemes are always refused.
+	ActionsAllowedHosts []string `yaml:"actions_allowed_hosts"`
+	// ActionsRequireSHA refuses any action not pinned to a full commit SHA
+	// (uses: org/repo@<40 hex>), GitHub's advice for third-party actions.
+	ActionsRequireSHA bool `yaml:"actions_require_sha"`
+	// ActionsRefreshInterval is how long a clone of an action's tag or
+	// branch is reused before the ref is fetched again, since upstream can
+	// move it. A commit SHA's clone is reused forever. Default: 1h.
+	ActionsRefreshInterval time.Duration `yaml:"actions_refresh_interval"`
+	ControllerImage        string        `yaml:"controller_image"`
+	JobSecrets             []JobSecret   `yaml:"job_secrets"`
+	AptProxyURL            string        `yaml:"apt_proxy_url"` // injected as http_proxy into job pods
+	JobResources           JobResources  `yaml:"job_resources"`
 	// ServiceResources caps each `services:` sidecar of a job pod. Without
 	// it a workflow could run its load in a service container and step
 	// around job_resources.
@@ -159,6 +171,8 @@ func Default() *Config {
 			FetchTimeout:   30 * time.Second,
 			Timeout:        3 * time.Hour,
 			SeccompProfile: "RuntimeDefault",
+
+			ActionsRefreshInterval: time.Hour,
 		},
 		Cache: CacheConfig{
 			Enabled:      true,
@@ -233,6 +247,9 @@ func Load(path string) (*Config, error) {
 	if cfg.Runner.SeccompProfile == "" {
 		cfg.Runner.SeccompProfile = defaults.Runner.SeccompProfile
 	}
+	if cfg.Runner.ActionsRefreshInterval == 0 {
+		cfg.Runner.ActionsRefreshInterval = defaults.Runner.ActionsRefreshInterval
+	}
 	if cfg.Log.Level == "" {
 		cfg.Log.Level = defaults.Log.Level
 	}
@@ -299,6 +316,17 @@ func (c *Config) Validate() error {
 		if errs := validation.IsDNS1123Subdomain(sa); len(errs) > 0 {
 			return fmt.Errorf("runner.job_service_account %q: %s", sa, strings.Join(errs, "; "))
 		}
+	}
+
+	for _, h := range c.Runner.ActionsAllowedHosts {
+		if h == "" || strings.ContainsAny(h, "/@ ") {
+			return fmt.Errorf("runner.actions_allowed_hosts: want a host or host:port, got %q", h)
+		}
+	}
+	// The cache keeps a ref's previous commit for jobs already resolved to
+	// it, so a refresh must not come round faster than a job starts.
+	if c.Runner.ActionsRefreshInterval < time.Minute {
+		return fmt.Errorf("runner.actions_refresh_interval must be >= 1m (got %s)", c.Runner.ActionsRefreshInterval)
 	}
 
 	// Cache.
@@ -368,6 +396,17 @@ func (c *Config) applyEnvOverrides() {
 	}
 	if v := os.Getenv("RUNNER_ACTIONS_URL"); v != "" {
 		c.Runner.ActionsURL = v
+	}
+	if v := os.Getenv("RUNNER_ACTIONS_ALLOWED_HOSTS"); v != "" {
+		c.Runner.ActionsAllowedHosts = strings.Split(v, ",")
+	}
+	if v := os.Getenv("RUNNER_ACTIONS_REQUIRE_SHA"); v != "" {
+		c.Runner.ActionsRequireSHA = v == "true" || v == "1"
+	}
+	if v := os.Getenv("RUNNER_ACTIONS_REFRESH_INTERVAL"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			c.Runner.ActionsRefreshInterval = d
+		}
 	}
 	if v := os.Getenv("CONTROLLER_IMAGE"); v != "" {
 		c.Runner.ControllerImage = v

@@ -67,6 +67,19 @@ runner:
   # way; rootlesskit needs it.
   seccompProfile: RuntimeDefault
 
+  # Where `uses:` actions may come from. actionsAllowedHosts, when set, lists
+  # the only hosts they may be fetched from (["github.com"]; host:port for a
+  # non-default port), including the host the default actions URL implies
+  # for a bare `org/repo@ref`. Empty allows any http(s) host; file:// and
+  # other schemes are always refused. actionsRequireSha refuses any action
+  # not pinned to a full commit SHA. A tag or branch is fetched again once
+  # its clone is older than actionsRefreshInterval, since upstream can move
+  # it; a SHA's clone is kept forever. The job log names the commit each
+  # action resolved to either way.
+  actionsAllowedHosts: []
+  actionsRequireSha: false
+  actionsRefreshInterval: 1h
+
   # K8s secrets to mount into job pods (e.g., BuildKit TLS certs)
   jobSecrets: []
   # - name: buildkit-client-certs
