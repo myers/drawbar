@@ -503,3 +503,32 @@ func TestValidate_SeccompProfile(t *testing.T) {
 		assert.ErrorContains(t, cfg.Validate(), "runner.seccomp_profile", "%q", bad)
 	}
 }
+
+func TestJobServiceAccount(t *testing.T) {
+	assert.Empty(t, Default().Runner.JobServiceAccount, "unset keeps the namespace default account")
+
+	tmp, err := os.CreateTemp("", "drawbar-cfg-*.yaml")
+	require.NoError(t, err)
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString("server:\n  url: https://example\nrunner:\n  labels: [\"x:docker://alpine\"]\n  job_service_account: drawbar-job\n")
+	require.NoError(t, err)
+	tmp.Close()
+	cfg, err := Load(tmp.Name())
+	require.NoError(t, err)
+	require.NoError(t, cfg.Validate())
+	assert.Equal(t, "drawbar-job", cfg.Runner.JobServiceAccount)
+
+	t.Setenv("RUNNER_JOB_SERVICE_ACCOUNT", "other-job")
+	cfg, err = Load(tmp.Name())
+	require.NoError(t, err)
+	assert.Equal(t, "other-job", cfg.Runner.JobServiceAccount, "env overrides the file")
+}
+
+func TestValidate_JobServiceAccount(t *testing.T) {
+	cfg := Default()
+	cfg.Server.URL = "http://localhost:3000"
+	for _, bad := range []string{"Drawbar-Job", "drawbar_job", "-job"} {
+		cfg.Runner.JobServiceAccount = bad
+		assert.ErrorContains(t, cfg.Validate(), "runner.job_service_account", "%q", bad)
+	}
+}

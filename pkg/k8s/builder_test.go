@@ -780,3 +780,50 @@ func TestBuildJob_StateStreamWritableByAnyRunnerUID(t *testing.T) {
 	require.Len(t, setup.Args, 1)
 	assert.Contains(t, setup.Args[0], "chmod 666 /shim/state.jsonl")
 }
+
+func TestBuildJob_PullPolicies(t *testing.T) {
+	// #8: under IfNotPresent a workflow could run a private image another
+	// pod left on the node. Workflow-named images are always pulled; images
+	// the operator configured are not.
+	base := JobConfig{
+		TaskID: 1, JobName: "j", Namespace: "gitea", Image: "node:24-trixie",
+		ControllerImage: "fj.example/drawbar:main",
+		Services:        []ServiceSpec{{Name: "db", Image: "postgres:16", Ports: []int32{5432}}},
+	}
+	for _, tc := range []struct {
+		name         string
+		fromWorkflow bool
+		runner       corev1.PullPolicy
+	}{
+		{"label image", false, corev1.PullIfNotPresent},
+		{"container: image", true, corev1.PullAlways},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			cfg.ImageFromWorkflow = tc.fromWorkflow
+			job, err := BuildJob(cfg)
+			require.NoError(t, err)
+			assert.Equal(t, tc.runner, findContainer(t, job, "runner").ImagePullPolicy)
+			assert.Equal(t, tc.runner, findContainer(t, job, "wait-for-services").ImagePullPolicy,
+				"wait-for-services runs the runner's image")
+			assert.Equal(t, corev1.PullAlways, findContainer(t, job, "svc-db").ImagePullPolicy,
+				"services are always workflow-chosen")
+			for _, name := range []string{"setup-shim", "state-agent"} {
+				assert.Equal(t, corev1.PullIfNotPresent, findContainer(t, job, name).ImagePullPolicy,
+					"%s runs drawbar's own image", name)
+			}
+		})
+	}
+}
+
+func TestBuildJob_ServiceAccount(t *testing.T) {
+	job, err := BuildJob(JobConfig{TaskID: 1, JobName: "j", Namespace: "gitea", Image: "node:24-trixie"})
+	require.NoError(t, err)
+	assert.Empty(t, job.Spec.Template.Spec.ServiceAccountName, "unset = namespace default")
+	assert.Empty(t, job.Spec.Template.Spec.ImagePullSecrets)
+
+	job, err = BuildJob(JobConfig{TaskID: 1, JobName: "j", Namespace: "gitea", Image: "node:24-trixie",
+		ServiceAccountName: "drawbar-job"})
+	require.NoError(t, err)
+	assert.Equal(t, "drawbar-job", job.Spec.Template.Spec.ServiceAccountName)
+}

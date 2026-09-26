@@ -330,28 +330,31 @@ func TestConvertJobSecrets_Empty(t *testing.T) {
 
 func TestResolveJobImage_FromLabels(t *testing.T) {
 	l := labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")}
-	image := resolveJobImage(l, []string{"ubuntu-latest"}, nil)
+	image, fromWorkflow := resolveJobImage(l, []string{"ubuntu-latest"}, nil)
 	assert.Equal(t, "node:24", image)
+	assert.False(t, fromWorkflow)
 }
 
 func TestResolveJobImage_ContainerOverride(t *testing.T) {
 	l := labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")}
 	container := &model.ContainerSpec{Image: "custom:latest"}
-	image := resolveJobImage(l, []string{"ubuntu-latest"}, container)
+	image, fromWorkflow := resolveJobImage(l, []string{"ubuntu-latest"}, container)
 	assert.Equal(t, "custom:latest", image)
+	assert.True(t, fromWorkflow, "container: image is the workflow's choice (#8)")
 }
 
 func TestResolveJobImage_NilContainer(t *testing.T) {
 	l := labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")}
-	image := resolveJobImage(l, []string{"ubuntu-latest"}, nil)
+	image, _ := resolveJobImage(l, []string{"ubuntu-latest"}, nil)
 	assert.Equal(t, "node:24", image)
 }
 
 func TestResolveJobImage_EmptyContainerImage(t *testing.T) {
 	l := labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")}
 	container := &model.ContainerSpec{Image: ""}
-	image := resolveJobImage(l, []string{"ubuntu-latest"}, container)
+	image, fromWorkflow := resolveJobImage(l, []string{"ubuntu-latest"}, container)
 	assert.Equal(t, "node:24", image)
+	assert.False(t, fromWorkflow)
 }
 
 // --- collectSecrets ---

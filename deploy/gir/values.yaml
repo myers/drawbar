@@ -101,6 +101,13 @@ serviceAccount:
   create: true
   name: drawbar-runner
 
+# Job pods run as drawbar-job (the chart default, stated here), which has no
+# pull secrets. Before #8 they ran as gitea's default account, which carries
+# forgejo-registry (user myers), so any workflow could pull any private image
+# on fj.
+jobServiceAccount:
+  create: true
+
 rbac:
   create: true
   # drawbar-credentials already exists on gir (see the header), so the

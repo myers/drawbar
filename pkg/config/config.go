@@ -10,6 +10,7 @@ import (
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 type Config struct {
@@ -52,6 +53,11 @@ type RunnerConfig struct {
 	// podman in a step). The BuildKit service sidecar keeps its own
 	// Unconfined profile either way.
 	SeccompProfile string `yaml:"seccomp_profile"`
+	// JobServiceAccount is the ServiceAccount of every job pod. Empty = the
+	// job namespace's default account, whose imagePullSecrets every job pod
+	// then inherits: any workflow could pull (and run) whatever those
+	// credentials can read. Name an account with no pull secrets.
+	JobServiceAccount string `yaml:"job_service_account"`
 }
 
 // JobResources caps a container of every job pod: runner.job_resources the
@@ -289,6 +295,11 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("runner.seccomp_profile must be RuntimeDefault or Unconfined (got %q)", c.Runner.SeccompProfile)
 	}
+	if sa := c.Runner.JobServiceAccount; sa != "" {
+		if errs := validation.IsDNS1123Subdomain(sa); len(errs) > 0 {
+			return fmt.Errorf("runner.job_service_account %q: %s", sa, strings.Join(errs, "; "))
+		}
+	}
 
 	// Cache.
 	if c.Cache.Enabled && c.Cache.Dir == "" {
@@ -384,6 +395,9 @@ func (c *Config) applyEnvOverrides() {
 	}
 	if v := os.Getenv("RUNNER_SECCOMP_PROFILE"); v != "" {
 		c.Runner.SeccompProfile = v
+	}
+	if v := os.Getenv("RUNNER_JOB_SERVICE_ACCOUNT"); v != "" {
+		c.Runner.JobServiceAccount = v
 	}
 	if v := os.Getenv("RUNNER_SHUTDOWN_TIMEOUT"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {

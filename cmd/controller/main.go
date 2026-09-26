@@ -254,6 +254,11 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 			"ephemeral_storage", cfg.Runner.JobResources.EphemeralStorage)
 	}
 	slog.Info("job pod seccomp profile", "profile", cfg.Runner.SeccompProfile)
+	if cfg.Runner.JobServiceAccount != "" {
+		slog.Info("job pod service account", "name", cfg.Runner.JobServiceAccount)
+	} else {
+		slog.Warn("job pods use the namespace's default service account and inherit its image pull secrets; set runner.job_service_account")
+	}
 	if len(serviceResources.Limits) > 0 {
 		slog.Info("job services capped", "cpu", cfg.Runner.ServiceResources.CPU, "memory", cfg.Runner.ServiceResources.Memory,
 			"ephemeral_storage", cfg.Runner.ServiceResources.EphemeralStorage)
@@ -279,6 +284,8 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 		RunnerResources:  runnerResources,
 		ServiceResources: serviceResources,
 		SeccompProfile:   corev1.SeccompProfileType(cfg.Runner.SeccompProfile),
+
+		JobServiceAccount: cfg.Runner.JobServiceAccount,
 	})
 
 	// Create poller.
@@ -629,6 +636,9 @@ type TaskHandlerConfig struct {
 	// SeccompProfile is each job pod's seccomp profile type (empty =
 	// RuntimeDefault).
 	SeccompProfile corev1.SeccompProfileType
+	// JobServiceAccount is each job pod's ServiceAccount (empty = the
+	// namespace default).
+	JobServiceAccount string
 }
 
 // makeTaskHandler returns a TaskHandler that executes workflow jobs as k8s Jobs.
@@ -655,8 +665,8 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			"runs_on", parsed.RunsOn,
 		)
 
-		image := resolveJobImage(cfg.Labels, parsed.RunsOn, parsed.Container)
-		slog.Info("resolved image", "image", image)
+		image, imageFromWorkflow := resolveJobImage(cfg.Labels, parsed.RunsOn, parsed.Container)
+		slog.Info("resolved image", "image", image, "from_workflow", imageFromWorkflow)
 
 		// Task context fields (used for action URL resolution, cache, etc.)
 		taskCtx := task.GetContext().GetFields()
@@ -848,6 +858,9 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			RunnerResources:  cfg.RunnerResources,
 			ServiceResources: cfg.ServiceResources,
 			SeccompProfile:   cfg.SeccompProfile,
+
+			ImageFromWorkflow:  imageFromWorkflow,
+			ServiceAccountName: cfg.JobServiceAccount,
 		}
 		k8sJob, err := k8s.BuildJob(jobCfg)
 		if err != nil {
@@ -994,13 +1007,14 @@ func buildEvalContext(task *runnerv1.Task, jobEnv map[string]string) *types.Eval
 	}
 }
 
-// resolveJobImage picks the container image from labels or job-level override.
-func resolveJobImage(l labels.Labels, runsOn []string, container *model.ContainerSpec) string {
-	image := l.PickPlatform(runsOn)
+// resolveJobImage picks the container image from labels or job-level
+// override, and reports whether the workflow chose it (`container:`) rather
+// than the operator's label.
+func resolveJobImage(l labels.Labels, runsOn []string, container *model.ContainerSpec) (image string, fromWorkflow bool) {
 	if container != nil && container.Image != "" {
-		image = container.Image
+		return container.Image, true
 	}
-	return image
+	return l.PickPlatform(runsOn), false
 }
 
 // collectSecrets extracts secret values from a task for log masking.

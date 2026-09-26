@@ -6,6 +6,19 @@
 {{- end }}
 {{- end }}
 
+{{- /*
+The job pods' ServiceAccount: jobServiceAccount.name, else "<fullname>-job"
+when the chart creates it, else empty (the job namespace's default account,
+whose imagePullSecrets every job pod would inherit).
+*/ -}}
+{{- define "drawbar.jobServiceAccountName" -}}
+{{- if .Values.jobServiceAccount.name -}}
+{{- .Values.jobServiceAccount.name -}}
+{{- else if .Values.jobServiceAccount.create -}}
+{{- printf "%s-job" (include "drawbar.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "drawbar.fullname" -}}
 {{- if .Values.fullnameOverride }}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}

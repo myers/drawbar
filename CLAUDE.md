@@ -188,6 +188,13 @@ exists.
   - setup-shim and state-agent (drawbar's image): uid/gid 1000,
     `runAsNonRoot`, read-only root filesystem, drop ALL with no add-back.
     `/shim/state.jsonl` is 0666 so a runner of any uid can append.
+  - Images (#8): workflow-chosen ones (`container:`, `services:`) are
+    `imagePullPolicy: Always`, so a workflow can't run a private image
+    some other pod left on the node; label images and drawbar's own image
+    stay `IfNotPresent`. Pods run as `runner.job_service_account` (chart:
+    `<fullname>-job`, no pull secrets). Never point that at an account
+    with `imagePullSecrets` (such as a namespace default with a registry
+    secret attached): every workflow could pull whatever it can read.
   - Exception: a `moby/buildkit` service (exact Docker Hub repository,
     `isBuildKitImage`) runs Unconfined seccomp with privilege escalation
     for rootlesskit. That is why the job namespace can't enforce PSA

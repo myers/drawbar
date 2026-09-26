@@ -56,7 +56,32 @@ type JobConfig struct {
 	// RuntimeDefault. Unconfined is the operator's opt-out for runners
 	// whose workflows need syscalls RuntimeDefault blocks.
 	SeccompProfile corev1.SeccompProfileType
+	// ImageFromWorkflow is true when Image came from the workflow's
+	// `container:` rather than from a runner label the operator configured.
+	// It decides the runner's pull policy (see workflowPullPolicy).
+	ImageFromWorkflow bool
+	// ServiceAccountName is the job pod's ServiceAccount. Empty = the
+	// namespace's default, whose imagePullSecrets (if any) the pod inherits
+	// and every workflow can then pull with. Point it at an account without
+	// pull secrets.
+	ServiceAccountName string
 }
+
+// Pull policies. A kubelet runs an image already in the node's store without
+// checking that the pod could have pulled it (the check is the
+// KubeletEnsureSecretPulledImages feature gate, off by default in k8s 1.34),
+// so under IfNotPresent a workflow could run any private image another pod
+// pulled with its own secret. Images the workflow names (`container:`,
+// `services:`) are therefore pulled every time, so the registry decides with
+// the job pod's own credentials; layers already on the node are not fetched
+// again, only the manifest. Images the operator chose (a runner label's
+// image, drawbar's own image) stay IfNotPresent: no registry round trip (or
+// Docker Hub pull) per job, and job pods can run drawbar's image without
+// holding its pull secret.
+const (
+	workflowPullPolicy = corev1.PullAlways
+	operatorPullPolicy = corev1.PullIfNotPresent
+)
 
 // helperUID is the USER of drawbar's own image, which setup-shim and
 // state-agent run.
@@ -212,6 +237,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		container := corev1.Container{
 			Name:            "svc-" + sanitizeK8sName(svc.Name),
 			Image:           svc.Image,
+			ImagePullPolicy: workflowPullPolicy,
 			RestartPolicy:   ptr.To(corev1.ContainerRestartPolicyAlways),
 			SecurityContext: sc,
 			Resources:       cfg.ServiceResources,
@@ -231,11 +257,17 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		initContainers = append(initContainers, container)
 	}
 
+	jobPullPolicy := operatorPullPolicy
+	if cfg.ImageFromWorkflow {
+		jobPullPolicy = workflowPullPolicy
+	}
+
 	// 2. Wait-for-services.
 	if waitScript := generateWaitScript(cfg.Services); waitScript != "" {
 		initContainers = append(initContainers, corev1.Container{
 			Name:            "wait-for-services",
 			Image:           cfg.Image,
+			ImagePullPolicy: jobPullPolicy,
 			Command:         []string{"/bin/sh", "-e", "-c"},
 			Args:            []string{waitScript},
 			SecurityContext: containerSecurity,
@@ -263,6 +295,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 	initContainers = append(initContainers, corev1.Container{
 		Name:            "setup-shim",
 		Image:           controllerImage,
+		ImagePullPolicy: operatorPullPolicy,
 		Command:         []string{"/bin/sh", "-c"},
 		Args:            []string{setupCmd},
 		SecurityContext: helperSecurity,
@@ -288,6 +321,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 	initContainers = append(initContainers, corev1.Container{
 		Name:            "state-agent",
 		Image:           controllerImage,
+		ImagePullPolicy: operatorPullPolicy,
 		RestartPolicy:   ptr.To(corev1.ContainerRestartPolicyAlways),
 		Command:         []string{"/shim/entrypoint", "tail", "/shim/state.jsonl"},
 		SecurityContext: helperSecurity,
@@ -338,6 +372,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 	runner := corev1.Container{
 		Name:            "runner",
 		Image:           cfg.Image,
+		ImagePullPolicy: jobPullPolicy,
 		Command:         []string{"/shim/entrypoint", "run", "/shim/manifest.json"},
 		WorkingDir:      "/workspace",
 		VolumeMounts:    runnerMounts,
@@ -369,6 +404,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 					// Steps get no k8s API token and no *_SERVICE_HOST
 					// env describing the namespace's Services.
 					AutomountServiceAccountToken: ptr.To(false),
+					ServiceAccountName:           cfg.ServiceAccountName,
 					EnableServiceLinks:           ptr.To(false),
 					RestartPolicy:                corev1.RestartPolicyNever,
 					InitContainers:               initContainers,

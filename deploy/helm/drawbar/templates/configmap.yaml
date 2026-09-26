@@ -43,6 +43,9 @@ data:
       {{- if .Values.runner.seccompProfile }}
       seccomp_profile: {{ .Values.runner.seccompProfile | quote }}
       {{- end }}
+      {{- with include "drawbar.jobServiceAccountName" . }}
+      job_service_account: {{ . | quote }}
+      {{- end }}
       {{- if .Values.runner.jobSecrets }}
       job_secrets:
 {{ .Values.runner.jobSecrets | toYaml | indent 8 }}

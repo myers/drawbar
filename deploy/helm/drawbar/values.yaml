@@ -118,6 +118,19 @@ serviceAccount:
   create: true
   name: ""
 
+# The ServiceAccount job pods run as. A pod inherits its account's
+# imagePullSecrets, so job pods must not run as an account that has any
+# (typically the namespace's default, when a registry secret is attached to
+# it): every workflow could pull whatever that secret can read. The chart's
+# account has none. Workflow-chosen images (`container:`, `services:`) are
+# pulled Always, so the registry decides what the job pod may run; images
+# from runner.labels and drawbar's own image are IfNotPresent, so job pods
+# can start drawbar's image from the node without its pull secret.
+# create: false and name "" = the job namespace's default account.
+jobServiceAccount:
+  create: true
+  name: ""   # default "<fullname>-job"
+
 rbac:
   create: true
   # Grant create on secrets in the release namespace so the controller can
