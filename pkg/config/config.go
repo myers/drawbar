@@ -120,12 +120,6 @@ func (r JobResources) Requirements() (corev1.ResourceRequirements, error) {
 	return req, nil
 }
 
-// JobSecret describes a k8s Secret to mount into job pods.
-type JobSecret struct {
-	Name      string `yaml:"name"`       // k8s Secret name
-	MountPath string `yaml:"mount_path"` // mount as files at this path (empty = use envFrom)
-}
-
 type CacheConfig struct {
 	Enabled     bool   `yaml:"enabled"`       // default: true
 	Dir         string `yaml:"dir"`           // cache storage directory, default: /cache
@@ -327,6 +321,10 @@ func (c *Config) Validate() error {
 	// it, so a refresh must not come round faster than a job starts.
 	if c.Runner.ActionsRefreshInterval < time.Minute {
 		return fmt.Errorf("runner.actions_refresh_interval must be >= 1m (got %s)", c.Runner.ActionsRefreshInterval)
+	}
+
+	if err := validateJobSecrets(c.Runner.JobSecrets); err != nil {
+		return err
 	}
 
 	// Cache.

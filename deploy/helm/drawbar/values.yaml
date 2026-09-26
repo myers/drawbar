@@ -80,11 +80,26 @@ runner:
   actionsRequireSha: false
   actionsRefreshInterval: 1h
 
-  # K8s secrets to mount into job pods (e.g., BuildKit TLS certs)
+  # K8s Secrets (in the job namespace) handed to the job pods their scope
+  # allows, and no others (#11). A job runs whatever code its commit holds,
+  # so a secret given to a job is given to anyone who can push that commit.
+  #   repos:      required; "owner/name" or "owner/*" (path.Match globs).
+  #   refs:       optional full refs ("refs/heads/main", "refs/tags/v*");
+  #               empty = any ref. "*" does not cross "/".
+  #   events:     optional event names (push, workflow_dispatch, schedule,
+  #               pull_request, ...); empty = every event except pull_request*.
+  #   allowForks: give it to pull requests from forks too (needs a
+  #               pull_request* event in events). Default false.
+  #   mountPath:  mount the keys as read-only files here. Without it they are
+  #               injected as env vars, which every child process inherits;
+  #               prefer a mount.
+  # An entry without repos fails the render and stops the controller.
   jobSecrets: []
-  # - name: buildkit-client-certs
-  #   mountPath: /certs
-  # - name: registry-creds  # no mountPath = inject as env vars
+  # - name: registry-creds
+  #   mountPath: /run/secrets/registry
+  #   repos: [myorg/app]
+  #   refs: [refs/heads/main, "refs/tags/v*"]
+  #   events: [push, workflow_dispatch]
 
 cache:
   enabled: true

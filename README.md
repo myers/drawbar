@@ -219,7 +219,7 @@ jobs:
 | `runner.fetchTimeout` | FetchTask RPC timeout | `30s` |
 | `runner.gitCloneUrl` | Override URL for git clone | (uses `server.url`) |
 | `runner.jobNamespace` | Namespace for job pods | (release namespace) |
-| `runner.jobSecrets` | K8s Secrets to mount into job pods | `[]` |
+| `runner.jobSecrets` | K8s Secrets handed to job pods, each scoped to repos (and optionally refs and events); see Job Secrets | `[]` |
 | `runner.actionsAllowedHosts` | The only hosts `uses:` actions may be fetched from (e.g. `[github.com]`); empty allows any http(s) host. Other schemes are always refused | `[]` |
 | `runner.actionsRequireSha` | Refuse actions not pinned to a full commit SHA | `false` |
 | `runner.actionsRefreshInterval` | How long a tag or branch of an action is reused before it is fetched again (commit SHAs are kept forever) | `1h` |
@@ -241,15 +241,34 @@ jobs:
 
 #### Job Secrets
 
-Mount Kubernetes Secrets into job pods (e.g., registry credentials, TLS certs):
+Hand Kubernetes Secrets (e.g., registry credentials, TLS certs) to the job
+pods that need them. A job runs whatever code its commit holds, so a secret
+given to a job is given to anyone who can push that commit or open that pull
+request: each secret names the repositories it goes to, and nothing else gets
+it.
 
 ```yaml
 runner:
   jobSecrets:
-    - name: registry-creds          # inject as env vars (no mountPath)
-    - name: buildkit-client-certs   # mount as files
+    - name: registry-creds
+      mountPath: /run/secrets/registry   # files; omit to inject env vars (leakier)
+      repos: [myorg/app]                 # required: owner/name or owner/*
+      refs: [refs/heads/main, "refs/tags/v*"]  # optional; empty = any ref
+      events: [push, workflow_dispatch]  # optional; empty = all but pull_request*
+    - name: buildkit-client-certs
       mountPath: /certs
+      repos: ["myorg/*"]
+      events: [push, pull_request]       # same-repo PRs only...
+      allowForks: false                  # ...unless this is true
 ```
+
+A job gets a secret only when its repository matches `repos`, its ref
+matches `refs` (if set), its event is in `events` (if unset: any event but a
+pull request), and it is not a pull request from a fork unless `allowForks`
+is set. Patterns are `path.Match` globs, where `*` does not cross `/`. An
+entry without `repos` (the pre-#11 shape, which went to every job) stops the
+controller with an error. The controller logs, per job, which secrets it
+granted and which it withheld and why.
 
 ### Environment Variable Overrides
 

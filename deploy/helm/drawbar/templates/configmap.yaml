@@ -56,7 +56,22 @@ data:
       {{- end }}
       {{- if .Values.runner.jobSecrets }}
       job_secrets:
-{{ .Values.runner.jobSecrets | toYaml | indent 8 }}
+      {{- range .Values.runner.jobSecrets }}
+        - name: {{ required "runner.jobSecrets[].name is required" .name | quote }}
+          {{- if .mountPath }}
+          mount_path: {{ .mountPath | quote }}
+          {{- end }}
+          repos: {{ required (printf "runner.jobSecrets %s: repos is required; job secrets are scoped per repository (drawbar#11)" .name) .repos | toJson }}
+          {{- with .refs }}
+          refs: {{ toJson . }}
+          {{- end }}
+          {{- with .events }}
+          events: {{ toJson . }}
+          {{- end }}
+          {{- if .allowForks }}
+          allow_forks: true
+          {{- end }}
+      {{- end }}
       {{- end }}
     cache:
       enabled: {{ .Values.cache.enabled }}

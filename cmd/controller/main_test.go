@@ -14,6 +14,7 @@ import (
 	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
 	"github.com/myers/drawbar/pkg/cache"
 	"github.com/myers/drawbar/pkg/config"
+	"github.com/myers/drawbar/pkg/k8s"
 	"github.com/myers/drawbar/pkg/labels"
 	"github.com/myers/drawbar/pkg/server"
 	"github.com/myers/drawbar/pkg/types"
@@ -307,22 +308,65 @@ func TestBuildAptProxyEnv(t *testing.T) {
 	})
 }
 
-// --- convertJobSecrets ---
+// --- job secret scoping (#11) ---
 
-func TestConvertJobSecrets(t *testing.T) {
-	secrets := []config.JobSecret{
-		{Name: "my-secret", MountPath: "/secrets/my-secret"},
-		{Name: "env-secret", MountPath: ""},
+func prTaskCtx(event, head, base string) map[string]*structpb.Value {
+	ev, err := structpb.NewStruct(map[string]any{
+		"pull_request": map[string]any{
+			"head": map[string]any{"repo": map[string]any{"full_name": head}},
+			"base": map[string]any{"repo": map[string]any{"full_name": base}},
+		},
+	})
+	if err != nil {
+		panic(err)
 	}
-	mounts := convertJobSecrets(secrets)
-	require.Len(t, mounts, 2)
-	assert.Equal(t, "my-secret", mounts[0].Name)
-	assert.Equal(t, "/secrets/my-secret", mounts[0].MountPath)
-	assert.Equal(t, "", mounts[1].MountPath)
+	return map[string]*structpb.Value{
+		"repository": structpb.NewStringValue("org/app"),
+		"ref":        structpb.NewStringValue("refs/pull/7/head"),
+		"event_name": structpb.NewStringValue(event),
+		"event":      structpb.NewStructValue(ev),
+	}
 }
 
-func TestConvertJobSecrets_Empty(t *testing.T) {
-	mounts := convertJobSecrets(nil)
+func TestJobSecretScope_Push(t *testing.T) {
+	s := jobSecretScope(map[string]*structpb.Value{
+		"repository": structpb.NewStringValue("org/app"),
+		"ref":        structpb.NewStringValue("refs/heads/main"),
+		"event_name": structpb.NewStringValue("push"),
+	})
+	assert.Equal(t, config.JobScope{Repo: "org/app", Ref: "refs/heads/main", Event: "push"}, s)
+}
+
+func TestJobSecretScope_PullRequestFork(t *testing.T) {
+	assert.False(t, jobSecretScope(prTaskCtx("pull_request", "org/app", "org/app")).Fork, "same-repo PR")
+	assert.False(t, jobSecretScope(prTaskCtx("pull_request", "Org/App", "org/app")).Fork, "names compare case-insensitively")
+	assert.True(t, jobSecretScope(prTaskCtx("pull_request", "mallory/app", "org/app")).Fork)
+	assert.True(t, jobSecretScope(prTaskCtx("pull_request_target", "mallory/app", "org/app")).Fork)
+	assert.True(t, jobSecretScope(prTaskCtx("pull_request", "", "org/app")).Fork, "unknown head counts as a fork")
+}
+
+func TestSelectJobSecrets(t *testing.T) {
+	secrets := []config.JobSecret{
+		{Name: "registry", MountPath: "/run/secrets/registry", Repos: []string{"org/app"}},
+		{Name: "other-repo", Repos: []string{"org/lib"}},
+		{Name: "pr-ok", MountPath: "/pr", Repos: []string{"org/*"}, Events: []string{"pull_request"}},
+	}
+
+	mounts, granted, withheld := selectJobSecrets(secrets, config.JobScope{Repo: "org/app", Ref: "refs/heads/main", Event: "push"})
+	assert.Equal(t, []k8s.JobSecretMount{{Name: "registry", MountPath: "/run/secrets/registry"}}, mounts)
+	assert.Equal(t, []string{"registry"}, granted)
+	assert.Equal(t, []string{"other-repo: repository not in repos", "pr-ok: event not in events"}, withheld)
+
+	mounts, granted, _ = selectJobSecrets(secrets, config.JobScope{Repo: "org/app", Ref: "refs/pull/1/head", Event: "pull_request"})
+	assert.Equal(t, []string{"pr-ok"}, granted)
+	assert.Len(t, mounts, 1)
+
+	mounts, granted, withheld = selectJobSecrets(secrets, config.JobScope{Repo: "org/app", Ref: "refs/pull/1/head", Event: "pull_request", Fork: true})
+	assert.Empty(t, mounts, "no secret reaches a fork PR without allow_forks")
+	assert.Empty(t, granted)
+	assert.Contains(t, withheld, "pr-ok: pull request from a fork")
+
+	mounts, _, _ = selectJobSecrets(nil, config.JobScope{Repo: "org/app", Event: "push"})
 	assert.Nil(t, mounts)
 }
 

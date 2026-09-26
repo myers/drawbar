@@ -260,6 +260,16 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 			"ephemeral_storage", cfg.Runner.JobResources.EphemeralStorage)
 	}
 	slog.Info("job pod seccomp profile", "profile", cfg.Runner.SeccompProfile)
+	for _, s := range cfg.Runner.JobSecrets {
+		slog.Info("job secret configured", "name", s.Name, "mount_path", s.MountPath, "repos", s.Repos,
+			"refs", s.Refs, "events", s.Events, "allow_forks", s.AllowForks)
+		if s.MountPath == "" {
+			slog.Warn("job secret is injected as environment variables, which child processes inherit; prefer mount_path", "name", s.Name)
+		}
+	}
+	if len(cfg.Runner.JobSecrets) == 0 {
+		slog.Info("no job secrets configured")
+	}
 	if cfg.Runner.JobServiceAccount != "" {
 		slog.Info("job pod service account", "name", cfg.Runner.JobServiceAccount)
 	} else {
@@ -827,7 +837,15 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		// Artifact server URL (Forgejo handles artifacts server-side).
 		buildArtifactEnv(baseEnv, taskCtx["server_url"].GetStringValue(), cfg.GitCloneURL)
 
-		secretMounts := convertJobSecrets(cfg.JobSecrets)
+		// Job secrets go only to the jobs their scope names (#11).
+		secretScope := jobSecretScope(taskCtx)
+		secretMounts, grantedSecrets, withheldSecrets := selectJobSecrets(cfg.JobSecrets, secretScope)
+		if len(cfg.JobSecrets) > 0 {
+			slog.Info("job secrets", "task_id", task.GetId(), "repo", secretScope.Repo, "ref", secretScope.Ref,
+				"event", secretScope.Event, "fork", secretScope.Fork, "granted", grantedSecrets, "withheld", withheldSecrets)
+		} else {
+			slog.Debug("job secrets: none configured", "task_id", task.GetId())
+		}
 
 		// Build evaluation context for runtime if: conditions.
 		evalCtx := buildEvalContext(task, parsed.Env)
@@ -1234,16 +1252,38 @@ func buildAptProxyEnv(env map[string]string, aptProxyURL string) {
 	env["NO_PROXY"] = noProxy
 }
 
-// convertJobSecrets converts config JobSecrets to k8s builder format.
-func convertJobSecrets(secrets []config.JobSecret) []k8s.JobSecretMount {
-	var mounts []k8s.JobSecretMount
-	for _, s := range secrets {
-		mounts = append(mounts, k8s.JobSecretMount{
-			Name:      s.Name,
-			MountPath: s.MountPath,
-		})
+// jobSecretScope is what runner.job_secrets are matched against for this
+// task (#11). A pull request counts as from a fork unless the event payload
+// shows its head in the base repository.
+func jobSecretScope(taskCtx map[string]*structpb.Value) config.JobScope {
+	s := config.JobScope{
+		Repo:  taskCtx["repository"].GetStringValue(),
+		Ref:   taskCtx["ref"].GetStringValue(),
+		Event: taskCtx["event_name"].GetStringValue(),
 	}
-	return mounts
+	if config.IsPullRequestEvent(s.Event) {
+		pr := taskCtx["event"].GetStructValue().GetFields()["pull_request"].GetStructValue().GetFields()
+		repoName := func(side string) string {
+			return pr[side].GetStructValue().GetFields()["repo"].GetStructValue().GetFields()["full_name"].GetStringValue()
+		}
+		head, base := repoName("head"), repoName("base")
+		s.Fork = head == "" || !strings.EqualFold(head, base)
+	}
+	return s
+}
+
+// selectJobSecrets returns the mounts of the job secrets scope may receive,
+// and the names given and withheld (with the reason) for the log.
+func selectJobSecrets(secrets []config.JobSecret, scope config.JobScope) (mounts []k8s.JobSecretMount, granted, withheld []string) {
+	for _, s := range secrets {
+		if ok, why := s.Allows(scope); !ok {
+			withheld = append(withheld, s.Name+": "+why)
+			continue
+		}
+		granted = append(granted, s.Name)
+		mounts = append(mounts, k8s.JobSecretMount{Name: s.Name, MountPath: s.MountPath})
+	}
+	return mounts, granted, withheld
 }
 
 // extractCacheInfo finds the cache key, paths, and restore-keys from

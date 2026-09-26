@@ -77,6 +77,13 @@ runner:
   actionsRequireSha: false
   actionsRefreshInterval: 1h
 
+  # No job secrets on gir (stated here). Every chaos-inc workflow takes its
+  # credentials from gt's own Actions secrets (${{ secrets.X }}), which gt
+  # already scopes per repository and withholds from fork PRs. Any Secret
+  # added here must name its repos, and gets no pull request event unless
+  # listed in events (#11).
+  jobSecrets: []
+
 cache:
   enabled: true
   dir: /cache
