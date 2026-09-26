@@ -237,6 +237,7 @@ jobs:
 | `jobServiceAccount.create` | Create the job pods' ServiceAccount (`<fullname>-job`, no pull secrets). With `false` and no `name`, job pods run as the namespace default and inherit its `imagePullSecrets` | `true` |
 | `jobServiceAccount.name` | Job pods' ServiceAccount name | `""` |
 | `rbac.create` | Create RBAC roles | `true` |
+| `jobAdmissionPolicy.enabled` | Create a ValidatingAdmissionPolicy denying hostNetwork, hostPID, hostIPC, hostPorts and non-Default procMount to every pod in the job namespace (cluster-scoped) | `true` |
 
 #### Job Secrets
 

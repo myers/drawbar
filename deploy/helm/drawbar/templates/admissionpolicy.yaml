@@ -1,0 +1,78 @@
+{{- if .Values.jobAdmissionPolicy.enabled }}
+{{- $ns := include "drawbar.jobNamespace" . }}
+{{- $name := printf "%s-%s-deny-host-access" (include "drawbar.fullname" .) $ns }}
+{{- /*
+Deny host access to every pod in the job namespace (drawbar#10): the host
+network, PID and IPC namespaces, hostPorts, and a non-Default procMount, in
+containers, initContainers and ephemeralContainers alike.
+
+A job pod runs whatever the workflow says. With hostNetwork it reaches
+everything bound to the node's own interfaces (the k3s supervisor, the
+kubelet, local exporters) and can sniff pod traffic on the bridge. drawbar's
+builder never sets any of these, so the policy denies nothing drawbar makes;
+it stands in for PSS baseline, which the job namespace may not enforce (on
+gir it is labelled enforce: privileged for Gitea's hostPath).
+
+Scoped by namespace, not by pod label: the controller may create any Job in
+the job namespace, so a label it sets proves nothing about who built the pod.
+The cost is that it also covers the namespace's other pods (Gitea and friends
+on gir); none of them use the host network, PID, IPC or ports today. Turn it
+off here if yours must, and scope that workload elsewhere.
+
+Cluster-scoped, so installing the chart needs rights to create
+ValidatingAdmissionPolicies. The name carries the job namespace so releases
+in different namespaces don't collide.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/name: drawbar
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  # Each check runs over containers, initContainers and ephemeralContainers
+  # separately: concatenating them would mix two schema types (Container,
+  # EphemeralContainer), which the policy's type checker rejects.
+  validations:
+    - expression: >-
+        (!has(object.spec.hostNetwork) || object.spec.hostNetwork == false) &&
+        (!has(object.spec.hostPID) || object.spec.hostPID == false) &&
+        (!has(object.spec.hostIPC) || object.spec.hostIPC == false)
+      message: "hostNetwork, hostPID and hostIPC are not allowed in the drawbar job namespace"
+      reason: Forbidden
+    - expression: >-
+        object.spec.containers.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) &&
+        (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0))) &&
+        (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)))
+      message: "hostPort is not allowed in the drawbar job namespace"
+      reason: Forbidden
+    - expression: >-
+        object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.procMount) || c.securityContext.procMount == "Default") &&
+        (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.securityContext) || !has(c.securityContext.procMount) || c.securityContext.procMount == "Default")) &&
+        (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, !has(c.securityContext) || !has(c.securityContext.procMount) || c.securityContext.procMount == "Default"))
+      message: "a procMount other than Default is not allowed in the drawbar job namespace"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/name: drawbar
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny, Audit]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $ns }}
+{{- end }}

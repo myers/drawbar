@@ -127,6 +127,15 @@ storageQuota:
   requestsStorage: ""       # e.g. "305Gi"
   persistentVolumeClaims: ""  # e.g. "4"
 
+# A ValidatingAdmissionPolicy (+ binding) denying hostNetwork, hostPID,
+# hostIPC, hostPorts and a non-Default procMount to every pod in the job
+# namespace (drawbar#10). drawbar's jobs use none of them; a workflow must not
+# be able to either. It covers the namespace's other pods too, and it is
+# cluster-scoped, so installing it needs rights on
+# validatingadmissionpolicies. See templates/admissionpolicy.yaml.
+jobAdmissionPolicy:
+  enabled: true
+
 serviceAccount:
   create: true
   name: ""
