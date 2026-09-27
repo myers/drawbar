@@ -36,7 +36,7 @@ const maskText = "***"
 //     part of it that is the same at each of the three byte alignments, so
 //     the value is caught inside a longer base64 stream (a base64'd docker
 //     config or kubeconfig) and not only on its own
-//   - URL-encoded (query and path escaping)
+//   - URL-encoded, the ways Go, JavaScript and Python encoders do it
 //   - JSON string-escaped
 //
 // Every occurrence of every form is hidden, overlapping ones included: the
@@ -157,6 +157,14 @@ func maskForms(value string) []string {
 	}
 
 	forms = append(forms, url.QueryEscape(value), url.PathEscape(value))
+	// Other encoders keep other characters: JavaScript's encodeURIComponent
+	// keeps !'()*, Python's quote keeps /; and each writes a space as %20 or
+	// as +.
+	for _, keep := range []string{"", "!'()*", "/"} {
+		for _, space := range []string{"%20", "+"} {
+			forms = append(forms, percentEncode(value, keep, space))
+		}
+	}
 
 	forms = append(forms, jsonEscape(value, false), jsonEscape(value, true))
 	return forms
@@ -178,6 +186,28 @@ func base64Fragment(enc *base64.Encoding, value string, offset int) string {
 		return ""
 	}
 	return encoded[start:end]
+}
+
+// percentEncode percent-encodes every byte of value except the RFC 3986
+// unreserved characters and those in keep, writing a space as space.
+func percentEncode(value, keep, space string) string {
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9',
+			c == '-', c == '_', c == '.', c == '~', strings.IndexByte(keep, c) >= 0:
+			b.WriteByte(c)
+		case c == ' ':
+			b.WriteString(space)
+		default:
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&15])
+		}
+	}
+	return b.String()
 }
 
 // jsonEscape returns value as it appears inside a JSON string, without the

@@ -40,6 +40,12 @@ func TestMaskEncodedForms(t *testing.T) {
 		{"base64 url", base64.URLEncoding.EncodeToString([]byte(maskSecret)), "***"},
 		{"url query escape", "?p=" + url.QueryEscape(maskSecret) + "&x", "?p=***&x"},
 		{"url path escape", "/a/" + url.PathEscape(maskSecret) + "/b", "/a/***/b"},
+		// encodeURIComponent(`s3cr"et\ <p&q>/?=+ ~~~>>>`)
+		{"js encodeURIComponent", "u=s3cr%22et%5C%20%3Cp%26q%3E%2F%3F%3D%2B%20~~~%3E%3E%3E", "u=***"},
+		// urllib.parse.quote(...) keeps /
+		{"python quote", "s3cr%22et%5C%20%3Cp%26q%3E/%3F%3D%2B%20~~~%3E%3E%3E", "***"},
+		// urllib.parse.quote_plus(...)
+		{"python quote_plus", "s3cr%22et%5C+%3Cp%26q%3E%2F%3F%3D%2B+~~~%3E%3E%3E", "***"},
 		{"json escaped (html)", `{"k":` + string(jsonHTML) + `}`, `{"k":"***"}`},
 		{"json escaped (no html)", `{"k":"` + jsonEscape(maskSecret, false) + `"}`, `{"k":"***"}`},
 		{"unrelated text untouched", "nothing to see here", "nothing to see here"},
