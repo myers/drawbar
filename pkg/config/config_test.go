@@ -138,6 +138,31 @@ func TestValidate(t *testing.T) {
 	assert.Error(t, cfg.Validate(), "should fail without labels")
 }
 
+func TestValidate_GitCloneURL(t *testing.T) {
+	for _, tc := range []struct {
+		server, clone, errPart string
+	}{
+		{"https://gt.example.com", "", ""},
+		{"https://gt.example.com", "https://gt.example.com", ""},
+		{"https://gt.example.com", "https://gitea.gitea.svc:3443/", ""},
+		{"http://gitea.gitea.svc:80", "http://gitea.gitea.svc:80", ""},
+		{"https://gt.example.com", "http://gitea.gitea.svc:3000", "plain http"},
+		{"https://gt.example.com", "HTTP://gitea.gitea.svc:3000", "plain http"},
+		{"https://gt.example.com", "gitea.gitea.svc:3000", "want an http(s) URL"},
+		{"https://gt.example.com", "ssh://git@gt.example.com", "want an http(s) URL"},
+	} {
+		cfg := validConfig()
+		cfg.Server.URL = tc.server
+		cfg.Runner.GitCloneURL = tc.clone
+		err := cfg.Validate()
+		if tc.errPart == "" {
+			assert.NoError(t, err, "%s + %s", tc.server, tc.clone)
+		} else {
+			assert.ErrorContains(t, err, tc.errPart, "%s + %s", tc.server, tc.clone)
+		}
+	}
+}
+
 func TestValidate_Capacity(t *testing.T) {
 	cfg := validConfig()
 	cfg.Runner.Capacity = 0

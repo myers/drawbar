@@ -47,8 +47,7 @@ drawbar replaces DinD with native Kubernetes primitives:
 helm install runner oci://fj.monoloco.net/chaos-inc/drawbar \
   --namespace drawbar --create-namespace \
   --set server.url=https://gitea.example.com \
-  --set server.registrationToken=<token> \
-  --set runner.gitCloneUrl=http://gitea.gitea.svc:80
+  --set server.registrationToken=<token>
 ```
 
 Get a registration token: **Site Administration > Runners > Create Registration Token**.
@@ -59,7 +58,7 @@ drawbar needs two URLs:
 
 - **`server.url`** — Your Gitea external hostname (e.g., `https://gitea.example.com`). Used for runner registration, API calls, and as `GITHUB_SERVER_URL` in workflows. Gitea's `ROOT_URL` should match this — it's used to generate artifact signed upload URLs that job pods must be able to reach.
 
-- **`runner.gitCloneUrl`** (optional) — Internal k8s service URL for git clone (e.g., `http://gitea.gitea.svc:80`). Job pods use this instead of going through the external ingress, which is faster and avoids TLS/DNS issues. If omitted, `server.url` is used for cloning too.
+- **`runner.gitCloneUrl`** (optional) — Base URL job pods use for Gitea's artifact API (`ACTIONS_RUNTIME_URL`, `ACTIONS_RESULTS_URL`), with their runtime token. Defaults to `server.url`; leave it unset unless pods can't reach that. Checkout does not use it (`actions/checkout` clones from `GITHUB_SERVER_URL`). It must be `https` when `server.url` is: the controller refuses a plain `http` one, which would send the token in clear over the pod network.
 
 ## Architecture
 
@@ -217,7 +216,7 @@ jobs:
 | `runner.timeout` | Job timeout | `30m` |
 | `runner.fetchInterval` | Task poll interval | `2s` |
 | `runner.fetchTimeout` | FetchTask RPC timeout | `30s` |
-| `runner.gitCloneUrl` | Override URL for git clone | (uses `server.url`) |
+| `runner.gitCloneUrl` | Override URL for the artifact API in job pods; `https` if `server.url` is | (uses `server.url`) |
 | `runner.jobNamespace` | Namespace for job pods | (release namespace) |
 | `runner.jobSecrets` | K8s Secrets handed to job pods, each scoped to repos (and optionally refs and events); see Job Secrets | `[]` |
 | `runner.actionsAllowedHosts` | The only hosts `uses:` actions may be fetched from (e.g. `[github.com]`); empty allows any http(s) host. Other schemes are always refused | `[]` |

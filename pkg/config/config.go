@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -264,11 +265,35 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// validateGitCloneURL refuses a runner.git_clone_url that downgrades an https
+// server.url to plaintext. Job pods get it as ACTIONS_RUNTIME_URL and
+// ACTIONS_RESULTS_URL and send their runtime token to it, so plain http
+// would put that token on the pod network in clear (#13). A forge that is
+// plain http to begin with (a dev cluster) may keep an http clone URL.
+func validateGitCloneURL(serverURL, cloneURL string) error {
+	if cloneURL == "" {
+		return nil
+	}
+	u, err := url.Parse(cloneURL)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("runner.git_clone_url: want an http(s) URL, got %q", cloneURL)
+	}
+	s, err := url.Parse(serverURL)
+	if err == nil && s.Scheme == "https" && u.Scheme != "https" {
+		return fmt.Errorf("runner.git_clone_url %q is plain http but server.url is https: "+
+			"job pods would send their runtime token in clear; use an https URL or leave it unset to use server.url", cloneURL)
+	}
+	return nil
+}
+
 // Validate checks that required fields are set and values are sane.
 func (c *Config) Validate() error {
 	// Server.
 	if c.Server.URL == "" {
 		return fmt.Errorf("server.url is required (set via config or SERVER_URL)")
+	}
+	if err := validateGitCloneURL(c.Server.URL, c.Runner.GitCloneURL); err != nil {
+		return err
 	}
 
 	// Runner.
