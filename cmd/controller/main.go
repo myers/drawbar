@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	_ "net/http/pprof" // registers /debug/pprof/* on http.DefaultServeMux; we mount it explicitly below
+	"net/http/pprof"
 	"net/url"
 	"os"
 	"os/signal"
@@ -448,19 +448,61 @@ func startHealthServer(
 	pollStaleness time.Duration,
 	successFetchStaleness time.Duration,
 ) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", healthzHandler(
-		lastPoll, lastSuccessfulFetch,
-		inFlight, inBackoff,
-		pollStaleness, successFetchStaleness, capacity,
-		dumpGoroutinesToStderr,
-	))
-	mux.HandleFunc("/readyz", readyzHandler(registered))
-	mux.HandleFunc("/metrics/active-jobs", metricsHandler(activeJobs, capacity))
-	mux.Handle("/debug/pprof/", http.DefaultServeMux)
-	slog.Info("health server listening", "port", 8081)
-	if err := http.ListenAndServe(":8081", mux); err != nil {
+	mux := newHealthMux(
+		healthzHandler(
+			lastPoll, lastSuccessfulFetch,
+			inFlight, inBackoff,
+			pollStaleness, successFetchStaleness, capacity,
+			dumpGoroutinesToStderr,
+		),
+		readyzHandler(registered),
+		metricsHandler(activeJobs, capacity),
+	)
+	go startPprofServer()
+	slog.Info("health server listening", "addr", healthAddr)
+	if err := http.ListenAndServe(healthAddr, mux); err != nil {
 		slog.Error("health server error", "error", err)
+	}
+}
+
+const (
+	// healthAddr listens on every interface: kubelet probes come from the
+	// node, not from inside the pod.
+	healthAddr = ":8081"
+	// pprofAddr is loopback-only. Job pods share the controller's pod
+	// network and could otherwise pull stack traces and profiles, or burn
+	// its CPU with expensive ones (#1). Reach it with
+	// `kubectl port-forward <pod> 6060` (port-forward connects inside the
+	// pod's network namespace, so loopback works).
+	pprofAddr = "127.0.0.1:6060"
+)
+
+// newHealthMux serves the probe and metrics endpoints. It deliberately
+// carries no /debug/pprof/: see pprofAddr.
+func newHealthMux(healthz, readyz, metrics http.HandlerFunc) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", healthz)
+	mux.HandleFunc("/readyz", readyz)
+	mux.HandleFunc("/metrics/active-jobs", metrics)
+	return mux
+}
+
+// newPprofMux mounts net/http/pprof on its own mux rather than serving
+// http.DefaultServeMux, which the package's init also registers on.
+func newPprofMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	return mux
+}
+
+func startPprofServer() {
+	slog.Info("pprof server listening", "addr", pprofAddr)
+	if err := http.ListenAndServe(pprofAddr, newPprofMux()); err != nil {
+		slog.Error("pprof server error", "error", err)
 	}
 }
 

@@ -123,8 +123,8 @@ the heartbeat first to even capture it next time.
   `POLL LOOP WEDGED` at ERROR and writes a full goroutine dump
   (`runtime.Stack(buf, true)`) to **stderr**, exactly once per stale state.
   Use `kubectl logs --previous <pod>` after the kubelet restart to recover it.
-- Live introspection: `net/http/pprof` is mounted at `/debug/pprof/` on the
-  same port (8081). Always on (early alpha; port not exposed outside the
-  cluster). Grab a live dump with
-  `kubectl port-forward <pod> 8081 && curl localhost:8081/debug/pprof/goroutine?debug=2`
+- Live introspection: `net/http/pprof` is mounted at `/debug/pprof/` on
+  `127.0.0.1:6060`, loopback only (it was on 8081 until #1: job pods could
+  reach that port). Grab a live dump with
+  `kubectl port-forward <pod> 6060 && curl localhost:6060/debug/pprof/goroutine?debug=2`
   before the liveness probe restarts the pod.
