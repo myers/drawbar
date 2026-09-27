@@ -32,7 +32,7 @@ drawbar replaces DinD with native Kubernetes primitives:
 - **Artifact upload/download** — via `actions/upload-artifact@v3` / `actions/download-artifact@v3`
 - **OIDC tokens** — cloud auth actions (`aws-actions`, `google-github-actions`) supported
 - **Helm chart** — RBAC, ServiceAccount, PVC, health probes, cache Service
-- **Log masking** — secret values replaced with `***` in streamed logs
+- **Log masking** — secret values replaced with `***` in the job log sent to the forge: the forge's secrets, granted `jobSecrets`, and `::add-mask::` values, each with its base64 (also inside a longer base64 stream), URL-encoded and JSON-escaped forms, and each line of a multi-line value. Values under 4 characters are not masked (the controller logs a warning). Masking is a guard against accidents, not against a job that sets out to leak a secret, and it happens in the controller: `kubectl logs` on a job pod shows the output unmasked
 - **Crash recovery** — orphaned jobs cleaned up on controller restart
 
 ## Limitations
@@ -267,7 +267,9 @@ pull request), and it is not a pull request from a fork unless `allowForks`
 is set. Patterns are `path.Match` globs, where `*` does not cross `/`. An
 entry without `repos` (the pre-#11 shape, which went to every job) stops the
 controller with an error. The controller logs, per job, which secrets it
-granted and which it withheld and why.
+granted and which it withheld and why. The controller reads each granted
+secret to mask its values in the job log, so the chart gives it `get` on
+these Secrets by name; a job whose granted secret can't be read fails.
 
 ### Environment Variable Overrides
 

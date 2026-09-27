@@ -37,46 +37,13 @@ type Reporter struct {
 	// currentStep tracks which step is currently active for log routing.
 	currentStep int
 	masker      *logMasker
+	// maskLimitLogged is set once the job has been told its add-mask
+	// values no longer fit.
+	maskLimitLogged bool
 
 	// pending holds the merged result of a step's parts reported so far,
 	// for steps that run as several specs (a composite action's parts).
 	pending map[int]runnerv1.Result
-}
-
-// logMasker replaces secret values with *** in log output.
-// It stores the raw pairs so new values can be added dynamically (::add-mask::).
-type logMasker struct {
-	pairs    []string
-	replacer *strings.Replacer
-}
-
-func newLogMasker(secrets []string) *logMasker {
-	var pairs []string
-	for _, s := range secrets {
-		// Skip secrets of 3 characters or fewer to avoid excessive false-positive
-		// masking — very short values like "yes", "no", "1" appear frequently in
-		// normal log output and masking them would make logs unreadable.
-		if len(s) > 3 {
-			pairs = append(pairs, s, "***")
-		}
-	}
-	if len(pairs) == 0 {
-		return &logMasker{}
-	}
-	return &logMasker{pairs: pairs, replacer: strings.NewReplacer(pairs...)}
-}
-
-// add appends a new secret value to the masker and rebuilds the replacer.
-func (m *logMasker) add(value string) {
-	m.pairs = append(m.pairs, value, "***")
-	m.replacer = strings.NewReplacer(m.pairs...)
-}
-
-func (m *logMasker) mask(content string) string {
-	if m == nil || m.replacer == nil {
-		return content
-	}
-	return m.replacer.Replace(content)
 }
 
 // New creates a reporter for a task with the given number of steps.
@@ -99,31 +66,71 @@ func New(client Client, taskID int64, numSteps int, interval time.Duration) *Rep
 	}
 }
 
-// SetSecrets configures log masking for the given secret values.
+// SetSecrets configures log masking for the given secret values: each value
+// and the encoded forms a job is likely to print it in (see logMasker).
+// Values shorter than minMaskLen are not masked; the controller log says how
+// many, never which.
 func (r *Reporter) SetSecrets(secrets []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.masker = newLogMasker(secrets)
+	if r.masker.skipped > 0 {
+		slog.Warn("secrets too short to mask; they will appear in the job log as is",
+			"task_id", r.taskID, "count", r.masker.skipped, "min_length", minMaskLen)
+	}
 }
 
-// AddMask dynamically adds a secret value to the masker (for ::add-mask::).
+// AddMask masks a value the job asked to hide with ::add-mask::. The job
+// chooses these, so past maxMaskPatternBytes they are refused, and the job
+// log says so once.
 func (r *Reporter) AddMask(value string) {
-	if len(value) <= 3 {
-		return
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.masker == nil {
-		r.masker = &logMasker{}
+		r.masker = newLogMasker(nil)
 	}
-	r.masker.add(value)
+	if !r.masker.add(value) && !r.maskLimitLogged {
+		r.maskLimitLogged = true
+		slog.Warn("add-mask limit reached; further values are not masked",
+			"task_id", r.taskID, "max_bytes", maxMaskPatternBytes)
+		r.addLogLocked(fmt.Sprintf("drawbar: ::add-mask:: limit reached (%d bytes of masked forms); values masked from here on are NOT hidden", maxMaskPatternBytes))
+	}
+}
+
+// AddSecret masks one more secret the controller learned after the task
+// started (a job secret's value, the job's cache URL). Unlike AddMask it is
+// never refused.
+func (r *Reporter) AddSecret(value string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.masker == nil {
+		r.masker = newLogMasker(nil)
+	}
+	before := r.masker.skipped
+	r.masker.addValue(value, false)
+	if r.masker.skipped > before {
+		slog.Warn("secret too short to mask; it will appear in the job log as is",
+			"task_id", r.taskID, "min_length", minMaskLen)
+	}
+}
+
+// Mask returns s with every masked value hidden. Use it for text bound for
+// anywhere other than the job log, such as the controller's own log, that
+// may carry job output.
+func (r *Reporter) Mask(s string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.masker.mask(s)
 }
 
 // AddLog appends a log row and associates it with the current step.
 func (r *Reporter) AddLog(content string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.addLogLocked(content)
+}
 
+func (r *Reporter) addLogLocked(content string) {
 	// Mask secret values.
 	content = r.masker.mask(content)
 

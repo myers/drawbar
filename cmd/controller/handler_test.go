@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +24,7 @@ import (
 	"github.com/myers/drawbar/internal/gittest"
 	"github.com/myers/drawbar/pkg/actions"
 	"github.com/myers/drawbar/pkg/cache"
+	"github.com/myers/drawbar/pkg/config"
 	"github.com/myers/drawbar/pkg/k8s"
 	"github.com/myers/drawbar/pkg/labels"
 	forgeserver "github.com/myers/drawbar/pkg/server"
@@ -248,6 +251,119 @@ jobs:
 	manifest := manifestJSON(t, env, "test-ns", 30)
 	assert.Contains(t, manifest, secretValue)
 	assert.Contains(t, manifest, forgeToken)
+}
+
+// The values of the job secrets a job is granted, and the forge's secrets,
+// are masked in its log along with their encoded forms (#14).
+func TestMakeTaskHandler_MasksJobSecretsAndEncodings(t *testing.T) {
+	env := newHandlerTestEnv(t)
+	env.spawnPod("test-ns", 31)
+
+	const forgeSecret = "forge-secret-for-issue-14"
+	const fileSecret = "file-mounted-secret-for-issue-14"
+	const pem = "-----BEGIN KEY-----\nline-one-of-the-key\nline-two-of-the-key\n-----END KEY-----\n"
+	_, err := env.k8sClient.CoreV1().Secrets("test-ns").Create(context.Background(), &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "registry", Namespace: "test-ns"},
+		Data:       map[string][]byte{"token": []byte(fileSecret), "key.pem": []byte(pem)},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	jobOutput := strings.Join([]string{
+		"raw " + forgeSecret,
+		"b64 " + b64(forgeSecret),
+		"file " + fileSecret,
+		"file-b64 " + b64(fileSecret),
+		"file-url " + url.QueryEscape("x="+fileSecret+"&y"),
+		strings.TrimSuffix(pem, "\n"),
+		"pem-b64 " + b64(pem),
+	}, "\n") + "\n"
+
+	taskCtx := defaultTaskContext()
+	taskCtx.Fields["event_name"] = structpb.NewStringValue("push")
+	task := &runnerv1.Task{
+		Id: 31,
+		WorkflowPayload: []byte(`name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hi
+`),
+		Context: taskCtx,
+		Secrets: map[string]string{"MY_SECRET": forgeSecret},
+	}
+	watch := defaultWatchConfig()
+	watch.Streamer = &mockStreamer{content: jobOutput}
+	handler := makeTaskHandler(TaskHandlerConfig{
+		K8sClient:    env.k8sClient,
+		ServerClient: env.forgejoClient,
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
+		Timeout:      5 * time.Minute,
+		WatchConfig:  watch,
+		JobSecrets: []config.JobSecret{
+			{Name: "registry", MountPath: "/run/secrets/registry", Repos: []string{"myorg/myrepo"}},
+		},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	handler(ctx, task)
+	env.assertResult(runnerv1.Result_RESULT_SUCCESS)
+
+	env.fjs.mu.Lock()
+	logText := strings.Join(env.fjs.logLines, "\n")
+	env.fjs.mu.Unlock()
+	for _, leak := range []string{forgeSecret, b64(forgeSecret), fileSecret, b64(fileSecret), url.QueryEscape(fileSecret),
+		"line-one-of-the-key", "line-two-of-the-key", "BEGIN KEY", b64(pem)[:20]} {
+		assert.NotContains(t, logText, leak)
+	}
+	for _, want := range []string{"raw ***", "b64 ***", "file ***", "file-b64 ***", "file-url x%3D***%26y", "pem-b64 ***"} {
+		assert.Contains(t, logText, want)
+	}
+}
+
+// A granted job secret the controller cannot read is one it cannot mask:
+// the job fails before it is created.
+func TestMakeTaskHandler_UnreadableJobSecretFailsJob(t *testing.T) {
+	env := newHandlerTestEnv(t)
+	taskCtx := defaultTaskContext()
+	taskCtx.Fields["event_name"] = structpb.NewStringValue("push")
+	task := &runnerv1.Task{
+		Id: 32,
+		WorkflowPayload: []byte(`name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hi
+`),
+		Context: taskCtx,
+	}
+	handler := makeTaskHandler(TaskHandlerConfig{
+		K8sClient:    env.k8sClient,
+		ServerClient: env.forgejoClient,
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
+		Timeout:      5 * time.Minute,
+		WatchConfig:  defaultWatchConfig(),
+		JobSecrets: []config.JobSecret{
+			{Name: "missing", MountPath: "/run/secrets/missing", Repos: []string{"myorg/myrepo"}},
+		},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	handler(ctx, task)
+	env.assertResult(runnerv1.Result_RESULT_FAILURE)
+
+	jobs, err := env.k8sClient.BatchV1().Jobs("test-ns").List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, jobs.Items)
+	env.fjs.mu.Lock()
+	assert.Contains(t, strings.Join(env.fjs.logLines, "\n"), `job secret "missing"`)
+	env.fjs.mu.Unlock()
 }
 
 func TestMakeTaskHandler_InvalidWorkflow(t *testing.T) {

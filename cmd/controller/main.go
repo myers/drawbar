@@ -849,7 +849,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			scope := cacheScope(taskCtx)
 			cacheURL, releaseCache := cfg.CacheHandler.RegisterJob(scope, actionDirs...)
 			defer releaseCache()
-			rep.AddMask(cacheURL)
+			rep.AddSecret(cacheURL)
 			for _, dir := range actionDirs {
 				actionFetches = append(actionFetches, types.ActionFetch{Dir: dir, URL: cache.ActionURL(cacheURL, dir)})
 			}
@@ -887,6 +887,15 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 				"event", secretScope.Event, "fork", secretScope.Fork, "granted", grantedSecrets, "withheld", withheldSecrets)
 		} else {
 			slog.Debug("job secrets: none configured", "task_id", task.GetId())
+		}
+		// The job can print what it was given, so its values are masked like
+		// the forge's secrets (#14). A secret the controller cannot read is
+		// one it cannot mask: fail the job rather than run it unmasked.
+		if err := maskJobSecrets(ctx, cfg.K8sClient, cfg.Namespace, secretMounts, rep); err != nil {
+			slog.Error("failed to read job secrets for log masking", "task_id", task.GetId(), "error", err)
+			rep.AddLog(fmt.Sprintf("Failed to read job secrets for log masking: %v", err))
+			rep.Close(ctx, runnerv1.Result_RESULT_FAILURE)
+			return
 		}
 
 		// Build evaluation context for runtime if: conditions.
@@ -996,7 +1005,9 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		watchCfg.CommandProc = reporter.NewCommandProcessor(rep, debugEnabled)
 		result, err := k8s.WatchJob(ctx, cfg.K8sClient, cfg.Namespace, created.Name, rep, watchCfg)
 		if err != nil {
-			slog.Error("job watch error", "error", err)
+			// The error can carry a failing container's last log lines
+			// (formatPodFailure): mask it for the controller log too (#14).
+			slog.Error("job watch error", "task_id", task.GetId(), "error", rep.Mask(err.Error()))
 			rep.AddLog(fmt.Sprintf("Job execution error: %v", err))
 			result = runnerv1.Result_RESULT_FAILURE
 		}
@@ -1326,6 +1337,22 @@ func selectJobSecrets(secrets []config.JobSecret, scope config.JobScope) (mounts
 		mounts = append(mounts, k8s.JobSecretMount{Name: s.Name, MountPath: s.MountPath})
 	}
 	return mounts, granted, withheld
+}
+
+// maskJobSecrets adds the values of the job secrets a job was granted to
+// its log masker. The controller learns them only here: they reach the pod
+// by reference, read by the kubelet.
+func maskJobSecrets(ctx context.Context, client kubernetes.Interface, namespace string, mounts []k8s.JobSecretMount, rep *reporter.Reporter) error {
+	for _, m := range mounts {
+		secret, err := client.CoreV1().Secrets(namespace).Get(ctx, m.Name, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("job secret %q: %w", m.Name, err)
+		}
+		for _, v := range secret.Data {
+			rep.AddSecret(string(v))
+		}
+	}
+	return nil
 }
 
 // extractCacheInfo finds the cache key, paths, and restore-keys from
