@@ -401,7 +401,7 @@ func TestMakeTaskHandler_NoSteps(t *testing.T) {
 	t.Cleanup(server.Close)
 	forgejoClient := forgeserver.NewClient(server.URL, false, "uuid", "token", time.Second, 5*time.Second)
 
-	// Workflow with only an unsupported step type → no steps after filtering.
+	// Workflow whose only step neither runs nor uses anything → no steps.
 	task := &runnerv1.Task{
 		Id: 2,
 		WorkflowPayload: []byte(`name: Test
@@ -410,7 +410,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: ./local-only-action
+      - name: nothing to do
 `),
 		Context: &structpb.Struct{
 			Fields: map[string]*structpb.Value{},
@@ -856,7 +856,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: ./local-action
+      - uses: not-an-action-ref
 `),
 		Context: defaultTaskContext(),
 		Secrets: map[string]string{},
@@ -871,7 +871,8 @@ jobs:
 
 	handler(context.Background(), task)
 
-	// Local action is unsupported → no steps → failure.
+	// An unparseable action reference fails the job instead of being
+	// skipped (#20).
 	env.assertResult(runnerv1.Result_RESULT_FAILURE)
 }
 

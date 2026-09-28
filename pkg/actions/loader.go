@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -531,6 +532,21 @@ func RefuseContainerStep(uses string) error {
 	return nil
 }
 
+// LocalActionPath reports whether uses names a local action (`./path`),
+// and returns its directory relative to the workspace ("." for the root).
+// A path that leaves the workspace is an error.
+func LocalActionPath(uses string) (string, bool, error) {
+	uses = strings.TrimSpace(uses)
+	if !strings.HasPrefix(uses, "./") {
+		return "", false, nil
+	}
+	dir := path.Clean(uses)
+	if dir == ".." || strings.HasPrefix(dir, "../") {
+		return "", true, fmt.Errorf("local action %s is outside the workspace", uses)
+	}
+	return dir, true, nil
+}
+
 // dockerStepSpecs refuses a container action. drawbar runs every step in
 // the job's one runner container, so it cannot run an action's own image;
 // the job fails here rather than passing a step that never ran (#16).
@@ -559,6 +575,31 @@ func (m *ActionMeta) compositeStepSpecs(stepWith map[string]string, stepEnv map[
 			if err := RefuseContainerStep(step.Uses); err != nil {
 				return nil, fmt.Errorf("in %s: %w", m.Ref.String(), err)
 			}
+			// A local action inside a composite is relative to the job's
+			// workspace, as at the top level (#20).
+			if dir, ok, err := LocalActionPath(step.Uses); ok || err != nil {
+				if err != nil {
+					return nil, fmt.Errorf("in %s: %w", m.Ref.String(), err)
+				}
+				env := make(map[string]string)
+				for k, v := range stepEnv {
+					env[k] = v
+				}
+				for k, v := range step.GetEnv() {
+					env[k] = v
+				}
+				name := step.Name
+				if name == "" {
+					name = step.Uses
+				}
+				specs = append(specs, types.StepSpec{
+					Name:        name,
+					LocalAction: dir,
+					With:        step.With,
+					Env:         env,
+				})
+				continue
+			}
 			if ectx == nil || ectx.Cache == nil {
 				slog.Warn("nested action in composite skipped (no expansion context)",
 					"parent", m.Ref.String(), "nested", step.Uses)
@@ -567,9 +608,7 @@ func (m *ActionMeta) compositeStepSpecs(stepWith map[string]string, stepEnv map[
 
 			ref, err := ParseActionRef(step.Uses)
 			if err != nil {
-				slog.Warn("unsupported nested action reference",
-					"parent", m.Ref.String(), "uses", step.Uses, "error", err)
-				continue
+				return nil, fmt.Errorf("in %s: %w", m.Ref.String(), err)
 			}
 
 			refKey := ref.String()

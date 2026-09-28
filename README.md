@@ -24,6 +24,7 @@ drawbar replaces DinD with native Kubernetes primitives:
 - **Service containers** — postgres, redis, etc. as k8s native sidecars (k8s 1.28+)
 - **Expression evaluation** — `${{ github.* }}`, `${{ env.* }}`, `${{ secrets.* }}`, step `if:` conditions
 - **Action support** — Node.js, composite, Go, and shell actions via direct exec
+- **Local actions** (`uses: ./path`) — read from the job's checkout when the step runs, so check the repository out first. Node.js and composite local actions work; a node action's `pre:` is not run (as on GitHub). A local composite action can use other local actions but not remote ones, since those are fetched before the job starts; that fails the job
 - **`actions/checkout@v4`** — works natively (loaded as a Node.js action, auth via `GITHUB_TOKEN`)
 - **Action cache server** — GitHub Actions cache protocol with BoltDB + PVC storage
 - **Action repo caching** — actions cloned once to PVC, mounted via k8s subPath (zero copy per build)

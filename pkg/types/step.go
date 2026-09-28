@@ -17,17 +17,23 @@ const (
 )
 
 type StepSpec struct {
-	ID              string
-	Stage           string // StageMain, StagePre or StagePost
-	Group           string // ID of the workflow step this spec came from; set by the controller
-	Report          *int   // forge step this spec reports against; see ManifestStep.Report
-	Partial         bool   // more specs of the same forge step follow; see ManifestStep.Partial
-	Name            string
-	Shell           string // "sh", "bash", "python"
-	Script          string
-	Args            []string // direct exec mode (no shell); mutually exclusive with Script
-	Env             map[string]string
-	ActionDir       string // if set, mount this action from cache PVC
+	ID        string
+	Stage     string // StageMain, StagePre or StagePost
+	Group     string // ID of the workflow step this spec came from; set by the controller
+	Report    *int   // forge step this spec reports against; see ManifestStep.Report
+	Partial   bool   // more specs of the same forge step follow; see ManifestStep.Partial
+	Name      string
+	Shell     string // "sh", "bash", "python"
+	Script    string
+	Args      []string // direct exec mode (no shell); mutually exclusive with Script
+	Env       map[string]string
+	ActionDir string // if set, mount this action from cache PVC
+	// LocalAction is the workspace-relative directory of a local action
+	// (`uses: ./path`), and With its interpolated inputs. The entrypoint
+	// reads the action from the checked-out workspace when the step runs,
+	// since the controller never sees the job's checkout (#20).
+	LocalAction     string
+	With            map[string]string
 	ContinueOnError bool
 	If              string  // raw if: expression for runtime evaluation
 	TimeoutMinutes  float64 // 0 means no per-step timeout
@@ -108,6 +114,11 @@ type ManifestStep struct {
 	// Partial marks a spec that isn't the last one of its forge step (a
 	// composite action's parts): its end doesn't finish the step.
 	Partial bool `json:"partial,omitempty"`
+	// LocalAction, when set, makes this step a local action (`uses: ./path`):
+	// the workspace-relative directory holding its action.yml, read when the
+	// step runs. With holds the step's inputs. Command and Args are unused.
+	LocalAction string            `json:"localAction,omitempty"`
+	With        map[string]string `json:"with,omitempty"`
 }
 
 // StateEvent is written to state.jsonl for the controller to track step lifecycle.

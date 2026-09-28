@@ -827,3 +827,13 @@ func TestBuildJob_ServiceAccount(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "drawbar-job", job.Spec.Template.Spec.ServiceAccountName)
 }
+
+// A local action step reaches the entrypoint with its path and inputs (#20).
+func TestBuildJob_ManifestCarriesLocalAction(t *testing.T) {
+	manifest := buildManifest(JobConfig{
+		Steps: []types.StepSpec{{ID: "s", Name: "s", LocalAction: ".github/actions/hello", With: map[string]string{"who": "x"}}},
+	})
+	require.Len(t, manifest.Steps, 1)
+	assert.Equal(t, ".github/actions/hello", manifest.Steps[0].LocalAction)
+	assert.Equal(t, map[string]string{"who": "x"}, manifest.Steps[0].With)
+}

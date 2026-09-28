@@ -119,6 +119,15 @@ func runEntrypoint(manifestPath, workDir string) bool {
 	overallSuccess := true
 	hadFailure := false
 
+	// Workflow steps using a local action whose post stage the controller
+	// scheduled; any other local action with a post: script fails.
+	localPosts := make(map[string]bool)
+	for _, step := range manifest.Steps {
+		if step.LocalAction != "" && step.Stage == types.StagePost {
+			localPosts[step.Group] = true
+		}
+	}
+
 	for i, step := range manifest.Steps {
 		// Refresh /workspace/<path> -> /cache/<path> symlinks before every
 		// step. The previous step (most often actions/checkout) may have
@@ -205,7 +214,12 @@ func runEntrypoint(manifestPath, workDir string) bool {
 				time.Duration(step.TimeoutMinutes*float64(time.Minute)))
 		}
 
-		exitCode := executeStep(stepCtx, step, env)
+		var exitCode int
+		if step.LocalAction != "" {
+			exitCode = runLocalActionStep(stepCtx, step, env, manifest.Context, localPosts[step.Group])
+		} else {
+			exitCode = executeStep(stepCtx, step, env)
+		}
 
 		if cancelTimeout != nil {
 			cancelTimeout()

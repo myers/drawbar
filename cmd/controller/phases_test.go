@@ -227,3 +227,38 @@ func TestExpandWorkflowSteps_RefusesContainerSteps(t *testing.T) {
 		assert.Contains(t, err.Error(), "does not support Docker container actions", uses)
 	}
 }
+
+// A local action is neither skipped nor loaded by the controller: it
+// becomes a main spec and a post spec the entrypoint resolves from the
+// workspace (#20). An unparseable reference fails the job.
+func TestExpandWorkflowSteps_LocalAction(t *testing.T) {
+	eval := expressions.NewEvaluator(&exprparser.EvaluationEnvironment{Github: &model.GithubContext{Sha: "abc"}})
+	steps := []*model.Step{
+		{Uses: "actions/checkout@v4"},
+		{Uses: "./.github/actions/hello", With: map[string]string{"who": "${{ github.sha }}"}},
+	}
+	ws, toFetch, err := expandWorkflowSteps(steps, eval, fakeCheckout, nil)
+	require.NoError(t, err)
+	require.Len(t, toFetch, 1, "only the remote action is fetched")
+	require.Len(t, ws[1].Specs, 2)
+	main, post := ws[1].Specs[0], ws[1].Specs[1]
+	assert.Equal(t, ".github/actions/hello", main.LocalAction)
+	assert.Equal(t, "abc", main.With["who"])
+	assert.Equal(t, types.StageMain, main.Stage)
+	assert.Equal(t, types.StagePost, post.Stage)
+	assert.Equal(t, ".github/actions/hello", post.LocalAction)
+
+	ordered := orderStepPhases(ws)
+	assert.Equal(t, ".github/actions/hello", ordered[len(ordered)-2].LocalAction, "local post runs before checkout's post")
+
+	for _, uses := range []string{"./../outside", "not-a-ref"} {
+		_, _, err := expandWorkflowSteps([]*model.Step{{Uses: uses}}, eval, fakeCheckout, nil)
+		assert.Error(t, err, uses)
+	}
+}
+
+func fakeCheckout(ref *actions.ActionRef) (*actions.ActionMeta, error) {
+	return &actions.ActionMeta{Ref: ref, Dir: ref.ActionDir(), Action: &model.Action{Runs: model.ActionRuns{
+		Using: model.ActionRunsUsingNode20, Main: "main.js", Post: "post.js",
+	}}}, nil
+}

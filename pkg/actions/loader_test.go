@@ -313,3 +313,35 @@ func TestToStepSpecs_CompositeRefusesNestedContainerStep(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "does not support Docker container actions")
 }
+
+// A local action nested in a composite resolves against the job's
+// workspace in the pod, so it becomes a LocalAction spec (#20).
+func TestToStepSpecs_CompositeNestedLocalAction(t *testing.T) {
+	m := testMeta(model.ActionRuns{
+		Using: model.ActionRunsUsingComposite,
+		Steps: []model.Step{{Run: "echo hi"}, {Uses: "./.github/actions/hello", With: map[string]string{"who": "x"}}},
+	})
+	specs, err := m.ToStepSpecs(nil, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, specs, 2)
+	assert.Equal(t, ".github/actions/hello", specs[1].LocalAction)
+	assert.Equal(t, "x", specs[1].With["who"])
+}
+
+func TestLocalActionPath(t *testing.T) {
+	for uses, want := range map[string]string{
+		"./.github/actions/hello": ".github/actions/hello",
+		"./":                      ".",
+		"./a/../b":                "b",
+	} {
+		dir, ok, err := LocalActionPath(uses)
+		require.NoError(t, err, uses)
+		assert.True(t, ok, uses)
+		assert.Equal(t, want, dir, uses)
+	}
+	_, ok, err := LocalActionPath("./../elsewhere")
+	assert.True(t, ok)
+	assert.Error(t, err)
+	_, ok, _ = LocalActionPath("actions/checkout@v4")
+	assert.False(t, ok)
+}

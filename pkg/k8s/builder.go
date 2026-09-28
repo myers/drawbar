@@ -456,6 +456,8 @@ func buildManifest(cfg JobConfig) types.Manifest {
 			Group:           s.Group,
 			Report:          s.Report,
 			Partial:         s.Partial,
+			LocalAction:     s.LocalAction,
+			With:            s.With,
 		})
 	}
 	var cachePaths []string

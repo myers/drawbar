@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"log/slog"
 	"strings"
 
 	"github.com/myers/drawbar/pkg/actions"
@@ -71,11 +70,43 @@ func expandWorkflowSteps(steps []*model.Step, eval *expressions.Evaluator, load 
 			return nil, nil, err
 		}
 
-		// Generic action (node, composite, go, sh).
+		// A local action lives in the job's checkout, which only exists in
+		// the pod once an earlier step has made it: the entrypoint reads
+		// its action.yml when the step runs (#20).
+		if dir, ok, err := actions.LocalActionPath(step.Uses); ok || err != nil {
+			if err != nil {
+				return nil, nil, err
+			}
+			name := step.Name
+			if name == "" {
+				name = step.Uses
+			}
+			with, env := eval.InterpolateMap(step.With), eval.InterpolateMap(step.GetEnv())
+			out[workflowIdx].Specs = []types.StepSpec{{
+				Name:            name,
+				LocalAction:     dir,
+				With:            with,
+				Env:             env,
+				ContinueOnError: continueOnError,
+				TimeoutMinutes:  timeout,
+			}, {
+				// The action's post: script, if it turns out to have one;
+				// the entrypoint applies its post-if.
+				Name:        "Post " + name,
+				Stage:       types.StagePost,
+				If:          "always()",
+				LocalAction: dir,
+				With:        with,
+				Env:         env,
+			}}
+			continue
+		}
+
+		// Generic action (node, composite, go, sh). An unparseable
+		// reference fails the job rather than being skipped.
 		ref, err := actions.ParseActionRef(step.Uses)
 		if err != nil {
-			slog.Warn("unsupported action reference", "uses", step.Uses, "error", err)
-			continue
+			return nil, nil, fmt.Errorf("step uses %s: %w", step.Uses, err)
 		}
 		meta, err := load(ref)
 		if err != nil {
@@ -96,6 +127,10 @@ func expandWorkflowSteps(steps []*model.Step, eval *expressions.Evaluator, load 
 				Shell:  as.Shell,
 				Script: as.Script,
 				Args:   as.Args,
+				// A local action nested in a composite; its with: can
+				// hold expressions like a top-level step's.
+				LocalAction: as.LocalAction,
+				With:        eval.InterpolateMap(as.With),
 				// Action input defaults (from action.yml) may contain
 				// expressions like ${{ github.token }}.
 				Env:             eval.InterpolateMap(as.Env),
