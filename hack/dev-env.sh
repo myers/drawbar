@@ -52,6 +52,18 @@ cd "$PROJECT_DIR"
 
 log() { echo "==> $*"; }
 
+# A TLS-intercepting proxy's CA, if this machine has one: mounted into the k3s
+# node for image pulls and passed to the image build as EXTRA_CA_CERT.
+MITM_CERT="/usr/local/share/ca-certificates/mitmproxy-ca-cert.crt"
+
+build_image() {
+  if [ -f "$MITM_CERT" ]; then
+    make image IMAGE="$IMAGE" VERSION="$VERSION" EXTRA_CA_CERT="$MITM_CERT"
+  else
+    make image IMAGE="$IMAGE" VERSION="$VERSION"
+  fi
+}
+
 wait_for_pod() {
   local ns="$1" label="$2" timeout="${3:-120}"
   log "Waiting for pod $label in $ns (${timeout}s timeout)..."
@@ -86,7 +98,6 @@ cmd_up() {
 
   # If a MITM proxy CA cert exists, mount it into the k3s node so containerd
   # can pull images through the proxy.
-  MITM_CERT="/usr/local/share/ca-certificates/mitmproxy-ca-cert.crt"
   if [ -f "$MITM_CERT" ]; then
     log "MITM proxy cert detected, injecting into k3s node..."
     k3d_args+=(--volume "${MITM_CERT}:/etc/ssl/certs/mitmproxy-ca-cert.crt")
@@ -95,7 +106,7 @@ cmd_up() {
   k3d cluster create "$CLUSTER_NAME" "${k3d_args[@]}"
 
   log "Building runner image..."
-  make image IMAGE="$IMAGE" VERSION="$VERSION"
+  build_image
   docker push "$IMAGE:$VERSION"
 
   log "Deploying $SERVER..."
@@ -171,7 +182,7 @@ cmd_down() {
 
 cmd_rebuild() {
   log "Rebuilding runner image..."
-  make image IMAGE="$IMAGE" VERSION="$VERSION"
+  build_image
   docker push "$IMAGE:$VERSION"
 
   # Force imagePullPolicy=Always so the rollout actually picks up the

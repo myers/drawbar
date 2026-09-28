@@ -20,10 +20,15 @@ test:
 lint:
 	golangci-lint run
 
+# EXTRA_CA_CERT: path to a PEM CA cert (e.g. a mitmproxy CA) to trust in the
+# image, for building behind a TLS-intercepting proxy. Unset by default.
+EXTRA_CA_CERT ?=
+
 image:
 	docker build -t $(IMAGE):$(VERSION) \
 		--build-arg VERSION=$(VERSION) \
-		--build-arg GIT_COMMIT=$(GIT_COMMIT) .
+		--build-arg GIT_COMMIT=$(GIT_COMMIT) \
+		$(if $(EXTRA_CA_CERT),--build-arg EXTRA_CA_CERT="$$(cat $(EXTRA_CA_CERT))") .
 
 push: image
 	docker push $(IMAGE):$(VERSION)

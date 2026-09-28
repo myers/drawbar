@@ -30,7 +30,7 @@ Thumbs.db
 .runner
 *.env
 
-# MITM proxy cert (copied for Docker build)
+# MITM proxy CA: never commit one; pass it with `make image EXTRA_CA_CERT=<path>`
 mitmproxy-ca-cert.crt
 /.claude
 /reference

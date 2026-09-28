@@ -3,9 +3,13 @@ when:
   - event: push
     branch: main
 
+# Every step image is pinned by digest (tag kept for readability), like the
+# Dockerfile's bases: a re-pushed tag can't change what runs with the
+# registry credentials. Bump a pin by replacing the tag and digest together.
+
 steps:
   - name: build
-    image: moby/buildkit:buildx-stable-1
+    image: moby/buildkit:buildx-stable-1@sha256:28a898719c18a33f4e8000685287fa36fd0dd9560c6440227d3a732d79bb41d8
     environment:
       BUILDKIT_HOST: tcp://buildkitd.woodpecker-jobs.svc:1234
     commands:
@@ -29,14 +33,18 @@ steps:
   # The gir deployment is rendered from the chart (deploy/gir/), so a chart
   # or values change that breaks the render must fail before anything ships.
   - name: check-manifests
-    image: alpine/helm:3.17.3
+    image: alpine/helm:3.17.3@sha256:d899e6316789fec04ee95300a18e454b7942539cbb3d89bde3e0655d6ca2e895
     commands:
       - helm lint deploy/helm/drawbar
       - helm template drawbar deploy/helm/drawbar > /dev/null
       - DRAWBAR_IMAGE_TAG=check DRAWBAR_IMAGE_DIGEST=sha256:0000000000000000000000000000000000000000000000000000000000000000 deploy/gir/render.sh
 
+  # The pushed image is an index carrying SLSA provenance (mode=min: no build
+  # args or source paths) and an SPDX SBOM as attestation manifests; `docker
+  # buildx imagetools inspect --format '{{json .SBOM}}'` reads them back. The
+  # digest render.sh pins is the index's, so the attestations ship with it.
   - name: push-image
-    image: moby/buildkit:buildx-stable-1
+    image: moby/buildkit:buildx-stable-1@sha256:28a898719c18a33f4e8000685287fa36fd0dd9560c6440227d3a732d79bb41d8
     environment:
       BUILDKIT_HOST: tcp://buildkitd.woodpecker-jobs.svc:1234
     commands:
@@ -63,6 +71,8 @@ steps:
           --local context=. \
           --local dockerfile=. \
           --metadata-file build-metadata.json \
+          --opt attest:provenance=mode=min \
+          --opt attest:sbom=generator=docker/buildkit-syft-scanner:stable-1@sha256:ae4f3b554449e7e25548e7d8ccc029d17357348e30c6e3df01b92bc93654d6a9 \
           --output type=image,name=fj.monoloco.net/${CI_REPO}:${CI_COMMIT_BRANCH}-${CI_PIPELINE_CREATED}-${CI_COMMIT_SHA:0:8},push=true
     when:
       - event: push
@@ -80,7 +90,7 @@ steps:
   # artifact fluxing deploys: oci://fj.monoloco.net/chaos-inc/drawbar/manifests
   # (:<short sha> and :latest). Same plugin and tagging as memories-rs.
   - name: render-manifests
-    image: alpine/helm:3.17.3
+    image: alpine/helm:3.17.3@sha256:d899e6316789fec04ee95300a18e454b7942539cbb3d89bde3e0655d6ca2e895
     commands:
       - DRAWBAR_IMAGE_TAG=${CI_COMMIT_BRANCH}-${CI_PIPELINE_CREATED}-${CI_COMMIT_SHA:0:8} DRAWBAR_BUILD_METADATA=build-metadata.json deploy/gir/render.sh deploy/gir/out
     when:
@@ -88,7 +98,7 @@ steps:
         branch: main
 
   - name: push-manifests
-    image: fj.monoloco.net/myers/woodpecker-push-manifests:latest
+    image: fj.monoloco.net/myers/woodpecker-push-manifests:latest@sha256:99b984470a3438f6a35f7c767d0add6dc7228adc83b45131e07ca2ab5cfc2d9b
     environment:
       PLUGIN_MANIFESTS_PATH: deploy/gir/out
     commands:
@@ -104,7 +114,7 @@ steps:
   # Pokes the drawbar Receiver. Before fluxing switched to the artifact it
   # rescanned the ImageRepository; after, it reconciles the OCIRepository.
   - name: notify-flux
-    image: fj.monoloco.net/myers/woodpecker-notify-flux:v1.0.4
+    image: fj.monoloco.net/myers/woodpecker-notify-flux:v1.0.4@sha256:c0e71daa6b1add6cd5195ada036ac48ef6967f1f63579934c3f072ba5be5f378
     when:
       - event: push
         branch: main
@@ -121,7 +131,7 @@ steps:
               env: WEBHOOK_URL
 
   - name: push-helm
-    image: alpine/helm:3.17.3
+    image: alpine/helm:3.17.3@sha256:d899e6316789fec04ee95300a18e454b7942539cbb3d89bde3e0655d6ca2e895
     commands:
       - |
         mkdir -p ~/.config/helm/registry
