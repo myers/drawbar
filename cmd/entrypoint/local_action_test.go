@@ -134,10 +134,12 @@ func TestRunEntrypoint_LocalActionRefusals(t *testing.T) {
 			if tc.yml != "" {
 				files["act"] = tc.yml
 			}
-			_, _, stderr, ok := runLocalManifest(t, files,
-				[]types.ManifestStep{{ID: "s", Name: "s", LocalAction: "act"}})
+			_, _, stderr, ok := runLocalManifest(t, files, []types.ManifestStep{
+				{ID: "s", Name: "s", Group: "s", LocalAction: "act"},
+				{ID: "s-post", Name: "Post s", Stage: types.StagePost, Group: "s", If: "always()", LocalAction: "act"},
+			})
 			assert.False(t, ok)
-			assert.Contains(t, stderr, tc.want)
+			assert.Equal(t, 1, strings.Count(stderr, tc.want), "reported once, not again by the post step:\n%s", stderr)
 		})
 	}
 }

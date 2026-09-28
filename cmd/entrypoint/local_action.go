@@ -73,6 +73,12 @@ func (la *localAction) run(ctx context.Context, rel, stage string, with, env map
 		return fmt.Errorf("local action %s: %w", uses, err)
 	}
 	action, err := readLocalAction(dir)
+	isNode := err == nil && strings.HasPrefix(string(action.Runs.Using), "node")
+	if stage == types.StagePost && !isNode {
+		// Only a node action has a post: script. Anything wrong with the
+		// action failed its main step already; don't report it twice.
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("local action %s: %w (check the repository out with actions/checkout before this step)", uses, err)
 	}
@@ -87,9 +93,6 @@ func (la *localAction) run(ctx context.Context, rel, stage string, with, env map
 		model.ActionRunsUsingNode20, model.ActionRunsUsingNode24:
 		return la.runNode(ctx, uses, dir, stage, action, inputs, actionEnv, depth)
 	case model.ActionRunsUsingComposite:
-		if stage == types.StagePost {
-			return nil // a composite has no post of its own
-		}
 		return la.runComposite(ctx, uses, dir, action, inputs, actionEnv, depth)
 	case model.ActionRunsUsingDocker:
 		return fmt.Errorf("local action %s runs in a container (runs.using: docker, image %q); drawbar does not support Docker container actions", uses, action.Runs.Image)
