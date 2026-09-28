@@ -1,6 +1,8 @@
 package cache
 
 import (
+	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -192,4 +194,17 @@ func TestServeAction_AcceptsActionDirCharset(t *testing.T) {
 		resp.Body.Close()
 		assert.Equal(t, http.StatusNotFound, resp.StatusCode, "name=%q must reach handler (404), not be 400-rejected", name)
 	}
+}
+
+// Jobs reach the cache by the host StartHandler is given (the Service name
+// in-cluster), not the controller pod's IP, which changes on restart (#16).
+func TestExternalURLUsesGivenHost(t *testing.T) {
+	h, err := StartHandler(t.TempDir(), "drawbar-cache.gitea.svc", 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { h.Close() })
+	port := h.listener.Addr().(*net.TCPAddr).Port
+	assert.Equal(t, fmt.Sprintf("http://drawbar-cache.gitea.svc:%d", port), h.ExternalURL())
+	jobURL, release := h.RegisterJob(Scope{Repo: "o/r", Ref: "refs/heads/main"})
+	defer release()
+	assert.True(t, strings.HasPrefix(jobURL, h.ExternalURL()+"/cache/"), jobURL)
 }

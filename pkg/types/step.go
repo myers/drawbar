@@ -27,9 +27,7 @@ type StepSpec struct {
 	Script          string
 	Args            []string // direct exec mode (no shell); mutually exclusive with Script
 	Env             map[string]string
-	Image           string   // optional image override (for Docker actions)
-	Cmd             []string // optional command override (for Docker actions)
-	ActionDir       string   // if set, mount this action from cache PVC
+	ActionDir       string // if set, mount this action from cache PVC
 	ContinueOnError bool
 	If              string  // raw if: expression for runtime evaluation
 	TimeoutMinutes  float64 // 0 means no per-step timeout

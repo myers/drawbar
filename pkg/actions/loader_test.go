@@ -182,38 +182,19 @@ func TestToStepSpecs_Node_NoMain(t *testing.T) {
 	assert.Contains(t, err.Error(), "no main entry point")
 }
 
-func TestToStepSpecs_Docker(t *testing.T) {
-	m := testMeta(model.ActionRuns{
-		Using: model.ActionRunsUsingDocker,
-		Image: "docker://alpine:3.18",
-	})
-	specs, err := m.ToStepSpecs(nil, nil, nil)
-	require.NoError(t, err)
-	require.Len(t, specs, 1)
-	assert.Equal(t, "alpine:3.18", specs[0].Image)
-}
-
-func TestToStepSpecs_Docker_Dockerfile(t *testing.T) {
-	m := testMeta(model.ActionRuns{
-		Using: model.ActionRunsUsingDocker,
-		Image: "Dockerfile",
-	})
-	_, err := m.ToStepSpecs(nil, nil, nil)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "Dockerfile build")
-}
-
-func TestToStepSpecs_Docker_Entrypoint(t *testing.T) {
-	m := testMeta(model.ActionRuns{
-		Using:      model.ActionRunsUsingDocker,
-		Image:      "docker://myimage:latest",
-		Entrypoint: "/entrypoint.sh",
-		Args:       []string{"--flag", "value"},
-	})
-	specs, err := m.ToStepSpecs(nil, nil, nil)
-	require.NoError(t, err)
-	require.Len(t, specs, 1)
-	assert.Equal(t, []string{"/entrypoint.sh", "--flag", "value"}, specs[0].Cmd)
+// A container action must fail the job, never become an empty step that
+// passes without running (#16).
+func TestToStepSpecs_Docker_Refused(t *testing.T) {
+	for _, runs := range []model.ActionRuns{
+		{Using: model.ActionRunsUsingDocker, Image: "docker://alpine:3.18"},
+		{Using: model.ActionRunsUsingDocker, Image: "Dockerfile"},
+		{Using: model.ActionRunsUsingDocker, Image: "docker://myimage:latest", Entrypoint: "/entrypoint.sh", Args: []string{"--flag"}},
+	} {
+		specs, err := testMeta(runs).ToStepSpecs(nil, nil, nil)
+		require.Error(t, err, runs.Image)
+		assert.Contains(t, err.Error(), "does not support Docker container actions")
+		assert.Empty(t, specs)
+	}
 }
 
 func TestToStepSpecs_Go(t *testing.T) {
@@ -321,4 +302,14 @@ func TestToStepSpecs_Magic_EmitsNoopStepWithInputEnv(t *testing.T) {
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+}
+
+func TestToStepSpecs_CompositeRefusesNestedContainerStep(t *testing.T) {
+	m := testMeta(model.ActionRuns{
+		Using: model.ActionRunsUsingComposite,
+		Steps: []model.Step{{Run: "echo hi"}, {Uses: "docker://alpine:3"}},
+	})
+	_, err := m.ToStepSpecs(nil, nil, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not support Docker container actions")
 }

@@ -122,10 +122,15 @@ func (r JobResources) Requirements() (corev1.ResourceRequirements, error) {
 }
 
 type CacheConfig struct {
-	Enabled     bool   `yaml:"enabled"`       // default: true
-	Dir         string `yaml:"dir"`           // cache storage directory, default: /cache
-	Port        uint16 `yaml:"port"`          // cache proxy listen port, default: 9300
-	ServiceName string `yaml:"service_name"`  // k8s Service name for cache (set via CACHE_SERVICE_NAME)
+	Enabled bool   `yaml:"enabled"` // default: true
+	Dir     string `yaml:"dir"`     // cache storage directory, default: /cache
+	Port    uint16 `yaml:"port"`    // cache proxy listen port, default: 9300
+	// ServiceName is the host job pods reach the cache server by: the cache
+	// Service's DNS name, qualified with its namespace (the chart sets
+	// "<release>-cache.<namespace>.svc" via CACHE_SERVICE_NAME). Unlike the
+	// controller pod's IP it survives restarts. Empty falls back to the
+	// controller's outbound IP, for running outside a cluster.
+	ServiceName string `yaml:"service_name"`
 	MaxJobBytes int64  `yaml:"max_job_bytes"` // per-job artifact-cache upload budget in bytes, default: 10 GiB
 	// MinFreeBytes is the free space the artifact cache keeps on its volume
 	// for the SQLite DB and the action clones next to the blobs. Uploads

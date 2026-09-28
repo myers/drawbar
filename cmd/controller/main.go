@@ -646,7 +646,10 @@ func startCacheServer(cfg config.CacheConfig) (*cache.Handler, error) {
 	if err := os.MkdirAll(cfg.Dir, 0o755); err != nil {
 		return nil, fmt.Errorf("creating cache dir %s: %w", cfg.Dir, err)
 	}
-	h, err := cache.StartHandler(cfg.Dir, "", cfg.Port)
+	if cfg.ServiceName == "" {
+		slog.Warn("cache.service_name is not set; jobs will reach the cache at this pod's IP, which changes on every restart")
+	}
+	h, err := cache.StartHandler(cfg.Dir, cfg.ServiceName, cfg.Port)
 	if err != nil {
 		return nil, err
 	}

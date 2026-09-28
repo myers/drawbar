@@ -146,7 +146,6 @@ jobs:
         if: ${{ false }}
         run: echo never
       - uses: ./local-action
-      - uses: docker://alpine:3
       - uses: test/plain@v1
         with:
           x: y
@@ -205,5 +204,26 @@ jobs:
 				assert.Equal(t, 1, finished[i], "step %d (%s) finishes once", i, giteaJob.Steps[i].String())
 			}
 		})
+	}
+}
+
+// A container step fails the whole expansion, so the job fails instead of
+// passing a step that never ran (#16): uses: docker://, a runs.using: docker
+// action, and a docker:// step nested in a composite action.
+func TestExpandWorkflowSteps_RefusesContainerSteps(t *testing.T) {
+	load := func(ref *actions.ActionRef) (*actions.ActionMeta, error) {
+		if ref.Org+"/"+ref.Repo == "test/container" {
+			return &actions.ActionMeta{Ref: ref, Dir: ref.ActionDir(), Action: &model.Action{Runs: model.ActionRuns{
+				Using: model.ActionRunsUsingDocker, Image: "docker://scanner:1",
+			}}}, nil
+		}
+		return fakeActions(ref)
+	}
+	eval := expressions.NewEvaluator(&exprparser.EvaluationEnvironment{Github: &model.GithubContext{}})
+	for _, uses := range []string{"docker://alpine:3", "test/container@v1"} {
+		steps := []*model.Step{{Run: "echo before"}, {Uses: uses}}
+		_, _, err := expandWorkflowSteps(steps, eval, load, nil)
+		require.Error(t, err, uses)
+		assert.Contains(t, err.Error(), "does not support Docker container actions", uses)
 	}
 }

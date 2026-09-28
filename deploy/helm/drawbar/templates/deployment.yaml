@@ -51,8 +51,10 @@ spec:
                   key: token
             {{- end }}
             {{- if .Values.cache.enabled }}
+            # Jobs reach the cache through its Service, qualified so it
+            # resolves from runner.jobNamespace too.
             - name: CACHE_SERVICE_NAME
-              value: "{{ include "drawbar.fullname" . }}-cache"
+              value: "{{ include "drawbar.fullname" . }}-cache.{{ .Release.Namespace }}.svc"
             {{- end }}
           ports:
             - containerPort: 8081

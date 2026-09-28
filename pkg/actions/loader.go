@@ -461,7 +461,7 @@ func (m *ActionMeta) ToStepSpecs(stepWith map[string]string, stepEnv map[string]
 		return m.nodeStepSpecs(env)
 
 	case model.ActionRunsUsingDocker:
-		return m.dockerStepSpecs(env)
+		return m.dockerStepSpecs()
 
 	case model.ActionRunsUsingComposite:
 		return m.compositeStepSpecs(stepWith, stepEnv, ectx)
@@ -522,28 +522,20 @@ func (m *ActionMeta) nodeStepSpecs(env map[string]string) ([]types.StepSpec, err
 	return specs, nil
 }
 
-func (m *ActionMeta) dockerStepSpecs(env map[string]string) ([]types.StepSpec, error) {
-	action := m.Action
-	image := action.Runs.Image
-
-	if strings.HasPrefix(image, "docker://") {
-		image = strings.TrimPrefix(image, "docker://")
-	} else if image == "Dockerfile" {
-		return nil, fmt.Errorf("Docker action %s uses Dockerfile build (not yet supported)", m.Ref.String())
+// RefuseContainerStep returns an error for a `uses: docker://image` step,
+// which drawbar cannot run for the same reason as dockerStepSpecs.
+func RefuseContainerStep(uses string) error {
+	if strings.HasPrefix(strings.TrimSpace(uses), "docker://") {
+		return fmt.Errorf("step uses %s: drawbar does not support Docker container actions", uses)
 	}
+	return nil
+}
 
-	spec := types.StepSpec{
-		Name:  m.Ref.String(),
-		Image: image,
-		Env:   env,
-	}
-
-	if action.Runs.Entrypoint != "" {
-		spec.Cmd = []string{action.Runs.Entrypoint}
-		spec.Cmd = append(spec.Cmd, action.Runs.Args...)
-	}
-
-	return []types.StepSpec{spec}, nil
+// dockerStepSpecs refuses a container action. drawbar runs every step in
+// the job's one runner container, so it cannot run an action's own image;
+// the job fails here rather than passing a step that never ran (#16).
+func (m *ActionMeta) dockerStepSpecs() ([]types.StepSpec, error) {
+	return nil, fmt.Errorf("action %s runs in a container (runs.using: docker, image %q); drawbar does not support Docker container actions", m.Ref.String(), m.Action.Runs.Image)
 }
 
 func (m *ActionMeta) compositeStepSpecs(stepWith map[string]string, stepEnv map[string]string, ectx *ExpandCtx) ([]types.StepSpec, error) {
@@ -564,6 +556,9 @@ func (m *ActionMeta) compositeStepSpecs(stepWith map[string]string, stepEnv map[
 				Env:    env,
 			})
 		} else if step.Uses != "" {
+			if err := RefuseContainerStep(step.Uses); err != nil {
+				return nil, fmt.Errorf("in %s: %w", m.Ref.String(), err)
+			}
 			if ectx == nil || ectx.Cache == nil {
 				slog.Warn("nested action in composite skipped (no expansion context)",
 					"parent", m.Ref.String(), "nested", step.Uses)

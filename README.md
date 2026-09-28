@@ -37,7 +37,7 @@ drawbar replaces DinD with native Kubernetes primitives:
 
 ## Limitations
 
-- **Docker actions** (`runs.using: docker`) are not supported. Use Node.js, composite, Go, or shell actions instead. This is by design — the single-container architecture is incompatible with per-step image switching.
+- **Docker actions** (`runs.using: docker`) are not supported: a job that uses one (or a `uses: docker://` step) fails. Use Node.js, composite, Go, or shell actions instead. This is by design — the single-container architecture is incompatible with per-step image switching.
 - **`actions/upload-artifact@v4`** and **`actions/download-artifact@v4`** do not work with Gitea/Forgejo — they throw `GHESNotSupportedError` for non-github.com servers. Use **v3** instead.
 - **`GITHUB_STEP_SUMMARY`** — the file is created for each step but the content is not sent to the server (Gitea's runner protocol has no summary field).
 
@@ -292,7 +292,6 @@ All config values can be overridden with environment variables:
 | `CACHE_DIR` | `cache.dir` |
 | `CACHE_PORT` | `cache.port` |
 | `CACHE_SERVICE_NAME` | `cache.service_name` |
-| `CACHE_PVC_NAME` | `cache.pvc_name` |
 | `SNAPSHOT_ENABLED` | `snapshot.enabled` |
 | `SNAPSHOT_CLASS` | `snapshot.class` |
 | `SNAPSHOT_STORAGE_CLASS` | `snapshot.storage_class` |

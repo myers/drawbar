@@ -36,15 +36,15 @@ const jobPrefix = "/cache/:token"
 
 // Handler implements the GitHub Actions cache protocol backed by SQLite + filesystem.
 type Handler struct {
-	dir        string
-	db         *sql.DB
-	storage    *Storage
-	router     *httprouter.Router
-	listener   net.Listener
-	server     *http.Server
-	outboundIP string
-	gcing      atomic.Bool
-	gcAt       time.Time
+	dir      string
+	db       *sql.DB
+	storage  *Storage
+	router   *httprouter.Router
+	listener net.Listener
+	server   *http.Server
+	host     string // host part of ExternalURL: what job pods dial
+	gcing    atomic.Bool
+	gcAt     time.Time
 
 	jobs        sync.Map // token -> *job
 	maxJobBytes atomic.Int64
@@ -54,8 +54,11 @@ type Handler struct {
 	evictMu      sync.Mutex
 }
 
-// StartHandler creates and starts a cache server on the given port.
-func StartHandler(dir string, outboundIP string, port uint16) (*Handler, error) {
+// StartHandler creates and starts a cache server on the given port. host is
+// the name job pods reach it by — in-cluster, the cache Service's DNS name,
+// which survives controller restarts. Empty falls back to this machine's
+// outbound IP, for running outside a cluster.
+func StartHandler(dir string, host string, port uint16) (*Handler, error) {
 	if dir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -78,9 +81,9 @@ func StartHandler(dir string, outboundIP string, port uint16) (*Handler, error) 
 		return nil, err
 	}
 
-	if outboundIP == "" {
+	if host == "" {
 		if ip := common.GetOutboundIP(); ip != nil {
-			outboundIP = ip.String()
+			host = ip.String()
 		} else {
 			db.Close()
 			return nil, fmt.Errorf("unable to determine outbound IP address")
@@ -88,11 +91,11 @@ func StartHandler(dir string, outboundIP string, port uint16) (*Handler, error) 
 	}
 
 	h := &Handler{
-		dir:        dir,
-		db:         db,
-		storage:    storage,
-		outboundIP: outboundIP,
-		freeSpace:  statfsFree,
+		dir:       dir,
+		db:        db,
+		storage:   storage,
+		host:      host,
+		freeSpace: statfsFree,
 	}
 	h.maxJobBytes.Store(DefaultMaxJobBytes)
 	h.minFreeBytes.Store(DefaultMinFreeBytes)
@@ -131,9 +134,8 @@ func StartHandler(dir string, outboundIP string, port uint16) (*Handler, error) 
 
 // ExternalURL returns the URL that job pods use to reach this cache server.
 func (h *Handler) ExternalURL() string {
-	return fmt.Sprintf("http://%s:%d",
-		h.outboundIP,
-		h.listener.Addr().(*net.TCPAddr).Port)
+	return "http://" + net.JoinHostPort(h.host,
+		strconv.Itoa(h.listener.Addr().(*net.TCPAddr).Port))
 }
 
 // Close shuts down the server and closes the database.

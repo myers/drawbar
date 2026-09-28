@@ -65,7 +65,13 @@ func expandWorkflowSteps(steps []*model.Step, eval *expressions.Evaluator, load 
 			continue
 		}
 
-		// Generic action (node, docker, composite, go, sh).
+		// A container step fails the job rather than being skipped: a
+		// skipped scanner would report green without running (#16).
+		if err := actions.RefuseContainerStep(step.Uses); err != nil {
+			return nil, nil, err
+		}
+
+		// Generic action (node, composite, go, sh).
 		ref, err := actions.ParseActionRef(step.Uses)
 		if err != nil {
 			slog.Warn("unsupported action reference", "uses", step.Uses, "error", err)
