@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
+	"github.com/nektos/act/pkg/common"
 	"github.com/nektos/act/pkg/exprparser"
 	"github.com/nektos/act/pkg/model"
 
@@ -166,6 +168,20 @@ type runDeps struct {
 
 // run is the core controller loop, testable without flag parsing or signal setup.
 func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
+	// The cache server runs in its own container (cmd/cache), apart from
+	// the runner credentials and this pod's Kubernetes token (#17); the
+	// controller only signs each job's cache token. The key comes first,
+	// before registration: the cache container waits for it to start.
+	// A nil *cache.Issuer in the interface would read as "cache on".
+	var cacheIssuer cacheRegistrar
+	if cfg.Cache.Enabled {
+		iss, err := newCacheIssuer(cfg.Cache, cfg.Runner.Timeout)
+		if err != nil {
+			return fmt.Errorf("setting up cache tokens: %w", err)
+		}
+		cacheIssuer = iss
+	}
+
 	// Register or reconnect.
 	serverClient, err := server.EnsureRegistered(ctx, server.RegisterConfig{
 		Endpoint:          cfg.Server.URL,
@@ -180,16 +196,6 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 	})
 	if err != nil {
 		return fmt.Errorf("registration failed: %w", err)
-	}
-
-	// Start cache server if enabled.
-	var cacheHandler *cache.Handler
-	if cfg.Cache.Enabled {
-		cacheHandler, err = startCacheServer(cfg.Cache)
-		if err != nil {
-			return fmt.Errorf("starting cache server: %w", err)
-		}
-		slog.Info("cache server started", "url", cacheHandler.ExternalURL())
 	}
 
 	// Set up action repo cache.
@@ -290,7 +296,7 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 		GitCloneURL:      cfg.Runner.GitCloneURL,
 		ActionsURL:       cfg.Runner.ActionsURL,
 		ControllerImage:  cfg.Runner.ControllerImage,
-		CacheHandler:     cacheHandler,
+		CacheHandler:     cacheIssuer,
 		JobSecrets:       cfg.Runner.JobSecrets,
 		ActionCache:      actionCache,
 		WatchConfig:      deps.watchCfg,
@@ -642,20 +648,37 @@ func readyzHandler(registered *atomic.Bool) http.HandlerFunc {
 	}
 }
 
-func startCacheServer(cfg config.CacheConfig) (*cache.Handler, error) {
+// cacheTokenSlack is how long a job's cache token outlives the job's
+// deadline (runner.timeout), for the release at task end to arrive first.
+const cacheTokenSlack = 10 * time.Minute
+
+// newCacheIssuer sets up signing of job cache tokens: it creates the
+// shared key and the revocation directory in cfg.AuthDir (or reuses them,
+// after a controller restart), for the cache container to read. Tokens
+// reach the cache at its Service and live until the job's deadline.
+func newCacheIssuer(cfg config.CacheConfig, jobTimeout time.Duration) (*cache.Issuer, error) {
 	if err := os.MkdirAll(cfg.Dir, 0o755); err != nil {
 		return nil, fmt.Errorf("creating cache dir %s: %w", cfg.Dir, err)
 	}
-	if cfg.ServiceName == "" {
-		slog.Warn("cache.service_name is not set; jobs will reach the cache at this pod's IP, which changes on every restart")
+	if err := os.MkdirAll(cfg.RevokeDir(), 0o755); err != nil {
+		return nil, fmt.Errorf("creating cache token revocation dir: %w", err)
 	}
-	h, err := cache.StartHandler(cfg.Dir, cfg.ServiceName, cfg.Port)
+	key, err := cache.LoadOrCreateKey(cfg.KeyFile())
 	if err != nil {
 		return nil, err
 	}
-	h.SetMaxJobBytes(cfg.MaxJobBytes)
-	h.SetMinFreeBytes(cfg.MinFreeBytes)
-	return h, nil
+	host := cfg.ServiceName
+	if host == "" {
+		slog.Warn("cache.service_name is not set; jobs will reach the cache at this pod's IP, which changes on every restart")
+		ip := common.GetOutboundIP()
+		if ip == nil {
+			return nil, fmt.Errorf("unable to determine outbound IP address for the cache URL")
+		}
+		host = ip.String()
+	}
+	baseURL := "http://" + net.JoinHostPort(host, strconv.Itoa(int(cfg.Port)))
+	slog.Info("cache tokens issued for the cache container", "url", baseURL, "auth_dir", cfg.AuthDir)
+	return cache.NewIssuer(key, baseURL, jobTimeout+cacheTokenSlack, cfg.RevokeDir()), nil
 }
 
 // actionPolicy is the action source policy from the config. The forge's
@@ -705,6 +728,12 @@ func logResolvedActions(rep *reporter.Reporter, metas []*actions.ActionMeta) {
 	}
 }
 
+// cacheRegistrar admits a job to the artifact cache: cache.Issuer, or an
+// in-process cache.Handler in tests.
+type cacheRegistrar interface {
+	RegisterJob(scope cache.Scope, actionDirs ...string) (string, func())
+}
+
 // TaskHandlerConfig holds all dependencies for the task handler.
 type TaskHandlerConfig struct {
 	K8sClient       kubernetes.Interface
@@ -715,7 +744,7 @@ type TaskHandlerConfig struct {
 	GitCloneURL     string
 	ActionsURL      string
 	ControllerImage string
-	CacheHandler    *cache.Handler
+	CacheHandler    cacheRegistrar
 	JobSecrets      []config.JobSecret
 	ActionCache     *actions.ActionCache
 	WatchConfig     k8s.WatchConfig             // optional; zero value uses defaults

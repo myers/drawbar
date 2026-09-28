@@ -29,6 +29,10 @@ RUN CGO_ENABLED=0 go build -trimpath \
     -ldflags "-s -w -X github.com/myers/drawbar/pkg/version.Version=${VERSION} -X github.com/myers/drawbar/pkg/version.GitCommit=${GIT_COMMIT}" \
     -o /out/entrypoint ./cmd/entrypoint/
 
+RUN CGO_ENABLED=0 go build -trimpath \
+    -ldflags "-s -w -X github.com/myers/drawbar/pkg/version.Version=${VERSION} -X github.com/myers/drawbar/pkg/version.GitCommit=${GIT_COMMIT}" \
+    -o /out/drawbar-cache ./cmd/cache/
+
 # Debian rather than distroless: the controller shells out to git for action
 # clones, and setup-shim runs `sh -c "cp /entrypoint ..."` from this image.
 FROM debian:trixie-slim@sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a
@@ -43,5 +47,7 @@ RUN if [ -n "$EXTRA_CA_CERT" ]; then \
 RUN useradd -u 1000 -m runner
 COPY --from=builder /out/controller /controller
 COPY --from=builder /out/entrypoint /entrypoint
+# The cache server, run as its own container next to the controller (#17).
+COPY --from=builder /out/drawbar-cache /drawbar-cache
 USER 1000
 ENTRYPOINT ["/controller"]

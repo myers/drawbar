@@ -24,6 +24,10 @@ spec:
         # Roll the pod when the config changes; the ConfigMap keeps one name.
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
+      # No token for the pod: only the controller container mounts one
+      # (kube-api-access below). The cache container, which job pods talk
+      # to, runs without API access (#17).
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ include "drawbar.shutdownGraceSeconds" . }}
       serviceAccountName: {{ include "drawbar.serviceAccountName" . }}
       {{- with .Values.imagePullSecrets }}
@@ -59,10 +63,6 @@ spec:
           ports:
             - containerPort: 8081
               name: health
-          {{- if .Values.cache.enabled }}
-            - containerPort: {{ .Values.cache.port }}
-              name: cache
-          {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -79,9 +79,15 @@ spec:
             - name: config
               mountPath: /config
               readOnly: true
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
             {{- if .Values.cache.enabled }}
+            # The controller clones actions into <dir>/actions-repo-cache.
             - name: cache
               mountPath: {{ .Values.cache.dir }}
+            - name: cache-auth
+              mountPath: {{ include "drawbar.cacheAuthDir" . }}
             {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -91,12 +97,92 @@ spec:
                 - ALL
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+        {{- if .Values.cache.enabled }}
+        # The artifact cache server (#17). Job pods reach it through the
+        # cache Service and send it uploads, so it runs as its own process
+        # with only what serving needs: the cache volume, the config, and
+        # the token key, read-only. No ServiceAccount token, no credentials,
+        # no registration token, and a separate PID namespace (the pod does
+        # not share one), so a compromise of it can't read the controller's.
+        - name: cache
+          image: {{ include "drawbar.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /drawbar-cache
+          args:
+            - --config=/config/config.yaml
+          env:
+            - name: CACHE_SERVICE_NAME
+              value: "{{ include "drawbar.fullname" . }}-cache.{{ .Release.Namespace }}.svc"
+          ports:
+            - containerPort: {{ .Values.cache.port }}
+              name: cache
+          # It listens once the controller has written the token key.
+          readinessProbe:
+            tcpSocket:
+              port: cache
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: cache
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 6
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: cache
+              mountPath: {{ .Values.cache.dir }}
+            # It serves action clones as tars; only the controller writes them.
+            - name: cache
+              mountPath: {{ .Values.cache.dir }}/actions-repo-cache
+              subPath: actions-repo-cache
+              readOnly: true
+            - name: cache-auth
+              mountPath: {{ include "drawbar.cacheAuthDir" . }}
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.cache.resources | nindent 12 }}
+        {{- end }}
       volumes:
         - name: config
           configMap:
             name: {{ include "drawbar.fullname" . }}-config
+        # What automountServiceAccountToken would mount, for the controller
+        # container alone.
+        - name: kube-api-access
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3607
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        apiVersion: v1
+                        fieldPath: metadata.namespace
         {{- if .Values.cache.enabled }}
         - name: cache
           persistentVolumeClaim:
             claimName: {{ include "drawbar.cacheClaimName" . }}
+        # The job-token key and revocation marks, shared by the controller
+        # (writes) and the cache container (reads). In memory: the key never
+        # touches disk, and a new pod gets a new key.
+        - name: cache-auth
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
         {{- end }}

@@ -53,6 +53,14 @@ same commit.
 {{- end -}}
 {{- end -}}
 
+{{- /*
+Where the controller writes the key it signs job cache tokens with, and
+marks them revoked; mounted read-only into the cache container.
+*/ -}}
+{{- define "drawbar.cacheAuthDir" -}}
+/run/drawbar/cache-auth
+{{- end -}}
+
 {{- define "drawbar.cacheClaimName" -}}
 {{- .Values.cache.existingClaim | default (printf "%s-cache" (include "drawbar.fullname" .)) -}}
 {{- end -}}

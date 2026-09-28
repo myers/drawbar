@@ -9,6 +9,7 @@
 package cache
 
 import (
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -31,7 +32,7 @@ import (
 const urlBase = "/_apis/artifactcache"
 
 // jobPrefix is where the per-job cache routes live: /cache/<token>/_apis/...
-// Every artifact-cache request must carry a token minted by RegisterJob.
+// Every artifact-cache request must carry a job token (see token.go).
 const jobPrefix = "/cache/:token"
 
 // Handler implements the GitHub Actions cache protocol backed by SQLite + filesystem.
@@ -46,7 +47,9 @@ type Handler struct {
 	gcing    atomic.Bool
 	gcAt     time.Time
 
-	jobs        sync.Map // token -> *job
+	auth        Auth
+	jobs        sync.Map // token ID -> *job
+	revoked     sync.Map // token ID -> struct{}: revoked in-process (RegisterJob)
 	maxJobBytes atomic.Int64
 
 	minFreeBytes atomic.Int64
@@ -57,8 +60,22 @@ type Handler struct {
 // StartHandler creates and starts a cache server on the given port. host is
 // the name job pods reach it by — in-cluster, the cache Service's DNS name,
 // which survives controller restarts. Empty falls back to this machine's
-// outbound IP, for running outside a cluster.
+// outbound IP, for running outside a cluster. Its job tokens are signed
+// with a random key and issued in-process by RegisterJob.
 func StartHandler(dir string, host string, port uint16) (*Handler, error) {
+	key := make([]byte, KeySize)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("generating cache token key: %w", err)
+	}
+	return StartHandlerAuth(dir, host, port, Auth{Key: key})
+}
+
+// StartHandlerAuth is StartHandler for job tokens issued elsewhere, by an
+// Issuer holding auth's key.
+func StartHandlerAuth(dir string, host string, port uint16, auth Auth) (*Handler, error) {
+	if len(auth.Key) != KeySize {
+		return nil, fmt.Errorf("cache token key: want %d bytes, got %d", KeySize, len(auth.Key))
+	}
 	if dir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -95,6 +112,7 @@ func StartHandler(dir string, host string, port uint16) (*Handler, error) {
 		db:        db,
 		storage:   storage,
 		host:      host,
+		auth:      auth,
 		freeSpace: statfsFree,
 	}
 	h.maxJobBytes.Store(DefaultMaxJobBytes)
@@ -448,6 +466,7 @@ func (h *Handler) gcCache() {
 		return
 	}
 	h.gcAt = time.Now()
+	h.pruneJobs(h.gcAt)
 
 	// Remove legacy entries written before caches were scoped to a repo
 	// and ref: no job can read them.

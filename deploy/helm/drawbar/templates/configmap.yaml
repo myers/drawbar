@@ -78,6 +78,7 @@ data:
       dir: {{ .Values.cache.dir | quote }}
       port: {{ .Values.cache.port }}
       max_job_bytes: {{ .Values.cache.maxJobBytes | int64 }}
+      auth_dir: {{ include "drawbar.cacheAuthDir" . | quote }}
       {{- if .Values.cache.minFreeBytes }}
       min_free_bytes: {{ .Values.cache.minFreeBytes | int64 }}
       {{- end }}

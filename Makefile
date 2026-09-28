@@ -4,15 +4,18 @@ GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 LDFLAGS := -s -w -X $(MODULE)/pkg/version.Version=$(VERSION) -X $(MODULE)/pkg/version.GitCommit=$(GIT_COMMIT)
 IMAGE ?= localhost:5001/drawbar
 
-.PHONY: build build-controller build-entrypoint test lint image push clean
+.PHONY: build build-controller build-entrypoint build-cache test lint image push clean
 
-build: build-controller build-entrypoint
+build: build-controller build-entrypoint build-cache
 
 build-controller:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o bin/controller ./cmd/controller/
 
 build-entrypoint:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o bin/entrypoint ./cmd/entrypoint/
+
+build-cache:
+	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o bin/drawbar-cache ./cmd/cache/
 
 test:
 	go test ./...

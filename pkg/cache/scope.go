@@ -1,11 +1,12 @@
 package cache
 
 import (
-	"crypto/rand"
-	"encoding/hex"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // DefaultMaxJobBytes is the default per-job upload budget: the total bytes
@@ -61,9 +62,12 @@ func (s Scope) canRead(c *Cache) bool {
 	return false
 }
 
-// job is a registered job's live cache session.
+// job is a live job's cache session, created on its token's first use.
+// The token carries the scope; the budget and reservations live here, in
+// memory, until the token expires.
 type job struct {
 	scope    Scope
+	exp      int64        // unix seconds: the token's expiry
 	written  atomic.Int64 // bytes uploaded so far, charged against the budget
 	reserved sync.Map     // cache id (int64) -> struct{}: entries this job may upload/commit
 	nReserve atomic.Int64
@@ -76,24 +80,13 @@ func (j *job) hasScope() bool {
 	return j.scope.Repo != "" && j.scope.Ref != ""
 }
 
-// RegisterJob admits a job to the cache under scope, and lets it download
-// the action sources in actionDirs (see ActionURL). It returns the job's
-// ACTIONS_CACHE_URL — a base URL carrying a fresh random token, ending in
-// "/" as @actions/cache expects — and a release func to call when the job
-// ends, after which the token is refused. A scope without a repository or
-// ref gets no artifact cache, only its actions.
+// RegisterJob mints a job token in-process, for when the controller and
+// the cache server share a process (tests, local runs); see
+// Issuer.RegisterJob. The release func revokes the token in memory.
 func (h *Handler) RegisterJob(scope Scope, actionDirs ...string) (string, func()) {
-	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic("crypto/rand: " + err.Error())
-	}
-	token := hex.EncodeToString(b[:])
-	j := &job{scope: scope, actions: map[string]bool{}}
-	for _, d := range actionDirs {
-		j.actions[d] = true
-	}
-	h.jobs.Store(token, j)
-	return h.jobURL(token), func() { h.jobs.Delete(token) }
+	i := &Issuer{key: h.auth.Key, baseURL: h.ExternalURL(), ttl: 24 * time.Hour, now: time.Now}
+	i.revoke = func(id string) { h.revoked.Store(id, struct{}{}) }
+	return i.RegisterJob(scope, actionDirs...)
 }
 
 // ActionURL is where the job holding jobURL (from RegisterJob) downloads
@@ -115,9 +108,49 @@ func (h *Handler) SetMaxJobBytes(n int64) {
 	h.maxJobBytes.Store(n)
 }
 
+// lookupJob verifies token and returns its job's session, or nil if the
+// token is forged, expired or revoked.
 func (h *Handler) lookupJob(token string) *job {
-	if v, ok := h.jobs.Load(token); ok {
+	c, err := verify(h.auth.Key, token, time.Now())
+	if err != nil || h.isRevoked(c.ID) {
+		return nil
+	}
+	if v, ok := h.jobs.Load(c.ID); ok {
 		return v.(*job)
 	}
-	return nil
+	j := &job{
+		scope:   Scope{Repo: c.Repo, Ref: c.Ref, ReadRefs: c.ReadRefs},
+		exp:     c.Exp,
+		actions: map[string]bool{},
+	}
+	for _, d := range c.Actions {
+		j.actions[d] = true
+	}
+	v, _ := h.jobs.LoadOrStore(c.ID, j)
+	return v.(*job)
+}
+
+func (h *Handler) isRevoked(id string) bool {
+	if _, ok := h.revoked.Load(id); ok {
+		return true
+	}
+	if h.auth.RevokeDir == "" {
+		return false
+	}
+	if !isSafeTokenID(id) {
+		return true
+	}
+	_, err := os.Stat(filepath.Join(h.auth.RevokeDir, id))
+	return err == nil
+}
+
+// pruneJobs forgets the sessions of expired tokens.
+func (h *Handler) pruneJobs(now time.Time) {
+	h.jobs.Range(func(k, v any) bool {
+		if v.(*job).exp <= now.Unix() {
+			h.jobs.Delete(k)
+			h.revoked.Delete(k)
+		}
+		return true
+	})
 }

@@ -468,6 +468,23 @@ func TestConfig_ServiceResourcesAndEphemeral_FromEnv(t *testing.T) {
 	assert.Equal(t, int64(2)<<30, cfg.Cache.MinFreeBytes)
 }
 
+func TestCacheAuthDir(t *testing.T) {
+	d := Default().Cache
+	assert.Equal(t, "/run/drawbar/cache-auth/key", d.KeyFile())
+	assert.Equal(t, "/run/drawbar/cache-auth/revoked", d.RevokeDir())
+
+	t.Setenv("SERVER_URL", "https://example")
+	t.Setenv("CACHE_AUTH_DIR", "/tmp/auth")
+	cfg, err := Load("/nonexistent")
+	require.NoError(t, err)
+	assert.Equal(t, "/tmp/auth", cfg.Cache.AuthDir)
+
+	cfg = validConfig()
+	cfg.Cache.Enabled = true
+	cfg.Cache.AuthDir = ""
+	assert.Error(t, cfg.Validate())
+}
+
 func TestDefault_CacheMinFreeBytes(t *testing.T) {
 	assert.Equal(t, int64(1)<<30, Default().Cache.MinFreeBytes)
 }

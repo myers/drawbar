@@ -689,7 +689,7 @@ jobs:
 	require.NoError(t, json.Unmarshal([]byte(manifestJSON(t, env, "test-ns", 21)), &m))
 	require.Len(t, m.Actions, 1)
 	a := m.Actions[0]
-	assert.Regexp(t, `^http://127\.0\.0\.1:\d+/cache/[0-9a-f]{64}/_apis/actions/`+a.Dir+`/tar$`, a.URL)
+	assert.Regexp(t, `^http://127\.0\.0\.1:\d+/cache/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/_apis/actions/`+a.Dir+`/tar$`, a.URL)
 
 	resp, err := http.Get(a.URL)
 	require.NoError(t, err)

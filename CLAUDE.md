@@ -25,9 +25,15 @@ Three top-level pieces:
   `$GITHUB_PATH` / `$GITHUB_OUTPUT` between steps, and writes a
   `/shim/state.jsonl` lifecycle stream the controller parses out-of-band
   (so steps can't fake their state via stdout).
-- **Cache server** (`pkg/cache/`) — HTTP server on `:9300` implementing the
-  GitHub Actions artifact-cache protocol. Backed by SQLite (WAL) + filesystem
-  on a PVC. Used by `actions/cache@v4`, `actions/upload-artifact`, etc.
+- **Cache server** (`cmd/cache/`, `pkg/cache/`) — HTTP server on `:9300`
+  implementing the GitHub Actions artifact-cache protocol. Backed by SQLite
+  (WAL) + filesystem on a PVC. Used by `actions/cache@v4`,
+  `actions/upload-artifact`, etc. It runs as its own container (`cache`,
+  binary `/drawbar-cache`) in the controller's pod, with no ServiceAccount
+  token, no credentials and the action clones read-only (#17). The
+  controller signs each job's token (HMAC-SHA256 over its scope, key in the
+  shared in-memory `cache.auth_dir`) and revokes it at task end by a file
+  in `auth_dir/revoked/`; tokens also expire at the job deadline.
 
 End-to-end task flow:
 
@@ -46,6 +52,8 @@ on success: snapshot workspace (optional)  ->  TTL cleanup
   shim binary is **not** here — it lives in `cmd/entrypoint/`.
 - `cmd/entrypoint/` — the binary copied into each job pod by `setup-shim`.
   Reads the manifest and runs steps in-container.
+- `cmd/cache/` — the cache server binary (`/drawbar-cache`), run as the
+  controller pod's `cache` container.
 
 `pkg/`
 

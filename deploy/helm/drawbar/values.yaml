@@ -118,6 +118,16 @@ cache:
   # the action clones (default 1 GiB). Uploads evict least-recently-used
   # entries to stay above it, and are refused (507) when they can't.
   minFreeBytes: 1073741824
+  # The cache server runs as its own container in the controller's pod
+  # (#17): job pods talk to it, so it gets no ServiceAccount token, no
+  # registration or runner credentials, and a read-only view of the action
+  # clones. These are its resources.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
 
 snapshot:
   enabled: false

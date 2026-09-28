@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -137,7 +138,20 @@ type CacheConfig struct {
 	// evict least-recently-used entries to stay above it and are refused
 	// when they can't. Default: 1 GiB.
 	MinFreeBytes int64 `yaml:"min_free_bytes"`
+	// AuthDir is a directory the controller and the cache server share, and
+	// nothing else: the controller writes the key it signs job tokens with
+	// ("key") and marks tokens revoked when their job ends ("revoked/"); the
+	// cache server only reads it. In the chart it is an in-memory emptyDir
+	// mounted read-only into the cache container. Default:
+	// /run/drawbar/cache-auth.
+	AuthDir string `yaml:"auth_dir"`
 }
+
+// KeyFile is where the key job tokens are signed with lives.
+func (c CacheConfig) KeyFile() string { return filepath.Join(c.AuthDir, "key") }
+
+// RevokeDir is where revoked job tokens are marked.
+func (c CacheConfig) RevokeDir() string { return filepath.Join(c.AuthDir, "revoked") }
 
 // SnapshotConfig controls ZFS-backed workspace caching via VolumeSnapshot CRD.
 type SnapshotConfig struct {
@@ -180,6 +194,7 @@ func Default() *Config {
 			Port:         9300,
 			MaxJobBytes:  10 << 30,
 			MinFreeBytes: 1 << 30,
+			AuthDir:      "/run/drawbar/cache-auth",
 		},
 		Snapshot: SnapshotConfig{
 			Size:          "10Gi",
@@ -264,6 +279,9 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Cache.MinFreeBytes == 0 {
 		cfg.Cache.MinFreeBytes = defaults.Cache.MinFreeBytes
+	}
+	if cfg.Cache.AuthDir == "" {
+		cfg.Cache.AuthDir = defaults.Cache.AuthDir
 	}
 
 	cfg.applyEnvOverrides()
@@ -366,6 +384,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Cache.MinFreeBytes < 0 {
 		return fmt.Errorf("cache.min_free_bytes must not be negative, got %d", c.Cache.MinFreeBytes)
+	}
+	if c.Cache.Enabled && c.Cache.AuthDir == "" {
+		return fmt.Errorf("cache.auth_dir is required when cache is enabled")
 	}
 
 	// Snapshot.
@@ -489,6 +510,9 @@ func (c *Config) applyEnvOverrides() {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 			c.Cache.MaxJobBytes = n
 		}
+	}
+	if v := os.Getenv("CACHE_AUTH_DIR"); v != "" {
+		c.Cache.AuthDir = v
 	}
 	if v := os.Getenv("CACHE_MIN_FREE_BYTES"); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil {

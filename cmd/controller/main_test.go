@@ -3,9 +3,10 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -872,38 +873,69 @@ func TestMetricsHandler_Zero(t *testing.T) {
 	assert.JSONEq(t, `{"active":0,"capacity":1}`, w.Body.String())
 }
 
-// --- startCacheServer ---
+// --- newCacheIssuer ---
 
-func TestStartCacheServer(t *testing.T) {
+// The controller no longer serves the cache (#17): it creates the shared
+// key and revocation dir, and its tokens are accepted by a cache server
+// started, like the cache container, from that key.
+func TestNewCacheIssuer_TokensWorkAgainstCacheContainer(t *testing.T) {
 	cacheDir := t.TempDir()
-	cfg := config.CacheConfig{
-		Enabled: true,
-		Dir:     cacheDir,
-		Port:    0,
+	cfg := config.CacheConfig{Enabled: true, Dir: cacheDir, AuthDir: t.TempDir(), ServiceName: "127.0.0.1"}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	type started struct {
+		h   *cache.Handler
+		err error
 	}
-
-	handler, err := startCacheServer(cfg)
+	ch := make(chan started, 1)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	require.NotNil(t, handler)
-	defer handler.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	cfg.Port = uint16(port)
+	go func() {
+		// The cache container waits for the controller's key.
+		key, err := cache.WaitForKey(ctx, cfg.KeyFile())
+		if err != nil {
+			ch <- started{err: err}
+			return
+		}
+		h, err := cache.StartHandlerAuth(cacheDir, cfg.ServiceName, cfg.Port, cache.Auth{Key: key, RevokeDir: cfg.RevokeDir()})
+		if err == nil {
+			h.SetMaxJobBytes(1)
+		}
+		ch <- started{h, err}
+	}()
 
-	assert.NotEmpty(t, handler.ExternalURL())
-	_, err = os.Stat(cacheDir)
-	assert.NoError(t, err)
-}
-
-func TestStartCacheServer_AppliesJobBudget(t *testing.T) {
-	handler, err := startCacheServer(config.CacheConfig{Enabled: true, Dir: t.TempDir(), MaxJobBytes: 1})
+	iss, err := newCacheIssuer(cfg, time.Hour)
 	require.NoError(t, err)
-	defer handler.Close()
+	s := <-ch
+	require.NoError(t, s.err)
+	defer s.h.Close()
 
-	url, release := handler.RegisterJob(cache.NewScope("org/a", "refs/heads/main", "", ""))
-	defer release()
-	resp, err := http.Post(url+"_apis/artifactcache/caches", "application/json",
-		strings.NewReader(`{"key":"k","version":"v1","cacheSize":2}`))
+	url, release := iss.RegisterJob(cache.NewScope("org/a", "refs/heads/main", "", ""))
+	assert.True(t, strings.HasPrefix(url, fmt.Sprintf("http://127.0.0.1:%d/cache/", port)), url)
+	post := func() int {
+		resp, err := http.Post(url+"_apis/artifactcache/caches", "application/json",
+			strings.NewReader(`{"key":"k","version":"v1","cacheSize":2}`))
+		require.NoError(t, err)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	assert.Equal(t, http.StatusBadRequest, post(), "over the cache container's job budget")
+	release()
+	assert.Equal(t, http.StatusUnauthorized, post(), "revoked at task end")
+
+	// A restarted controller reuses the key, so running jobs keep working.
+	iss2, err := newCacheIssuer(cfg, time.Hour)
+	require.NoError(t, err)
+	url2, release2 := iss2.RegisterJob(cache.NewScope("org/a", "refs/heads/main", "", ""))
+	defer release2()
+	resp, err := http.Get(url2 + "_apis/artifactcache/cache?keys=k&version=v1")
 	require.NoError(t, err)
 	resp.Body.Close()
-	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
 }
 
 func TestCacheScope_FromTaskContext(t *testing.T) {
