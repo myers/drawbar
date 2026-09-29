@@ -58,13 +58,13 @@ func newExprState(ctx *types.EvalContext, frames map[string]types.ManifestFrame)
 }
 
 // evaluator returns an evaluator over the static contexts with the given
-// env, steps and inputs contexts. It shares the job context, so a job
-// status set through one is seen by all.
+// env, steps and inputs contexts; nil inputs means the job's own (a
+// workflow_dispatch's). It shares the job context, so a job status set
+// through one is seen by all.
 func (x *exprState) evaluator(env map[string]string, steps map[string]*model.StepResult, inputs map[string]string) *expressions.Evaluator {
 	ee := *x.base
 	ee.Env = env
 	ee.Steps = steps
-	ee.Inputs = nil
 	if inputs != nil {
 		ee.Inputs = make(map[string]any, len(inputs))
 		for k, v := range inputs {

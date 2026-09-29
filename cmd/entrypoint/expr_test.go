@@ -177,6 +177,42 @@ runs:
 	}
 }
 
+// The matrix, strategy and inputs contexts come from the manifest, and
+// are seen by run:, env:, if: and the job's env:; inside a composite
+// action, inputs is the action's own (#22).
+func TestRunEntrypoint_MatrixStrategyInputs(t *testing.T) {
+	ctx := exprContext()
+	ctx.Matrix = map[string]any{"os": "linux", "n": 2, "cfg": map[string]any{"deep": "yes"}}
+	ctx.Strategy = map[string]any{"fail-fast": false, "max-parallel": 2}
+	ctx.Inputs = map[string]any{"who": "octo", "flag": true}
+	m := types.Manifest{
+		Steps: []types.ManifestStep{
+			{ID: "a", Command: `echo "run=${{ matrix.os }} ${{ matrix.n }} ${{ matrix.cfg.deep }} ${{ inputs.who }} ${{ inputs.flag }} ${{ strategy.fail-fast }} ${{ strategy.max-parallel }}" >> out.txt`},
+			{ID: "b", Command: `echo "env=$M $I $S $JOBM" >> out.txt`, Env: map[string]string{
+				"M": "${{ matrix.os }}", "I": "${{ inputs.who }}", "S": "${{ strategy.max-parallel }}",
+			}},
+			{ID: "c", If: "matrix.os == 'linux' && inputs.flag && !strategy.fail-fast", Command: `echo "if=yes" >> out.txt`},
+			{ID: "d", If: "matrix.os == 'windows'", Command: `echo "if=wrong" >> out.txt`},
+			{ID: "e", LocalAction: "act", With: map[string]string{"who": "action-${{ inputs.who }}"}},
+		},
+		BaseEnv: map[string]string{"JOBM": "job-${{ matrix.os }}"},
+		Context: ctx,
+	}
+	ctx.Env = map[string]string{"JOBM": "job-${{ matrix.os }}"}
+	out, stderr, _, ok := runExprManifest(t, m, map[string]string{"act": `
+name: act
+inputs:
+  who: {}
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      run: echo "action=${{ inputs.who }} ${{ matrix.os }}" >> out.txt
+`})
+	require.True(t, ok, stderr)
+	assert.Equal(t, "run=linux 2 yes octo true false 2\nenv=linux octo 2 job-linux\nif=yes\naction=action-octo linux\n", out)
+}
+
 // A remote composite's parts are evaluated in its frame: its inputs (from
 // the using step's with:, which can read earlier steps), its own parts'
 // outputs, its if:s and the using step's env:; its outputs: become the

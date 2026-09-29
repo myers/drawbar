@@ -83,7 +83,9 @@ on success: snapshot workspace (optional)  ->  TTL cleanup
   controller/entrypoint boundary (serialized as JSON in `manifest.json`).
 - `pkg/version/` — version + git commit, set via ldflags.
 - `pkg/workflow/` — minimal wrapper around `act/model.ReadWorkflow` that
-  enforces "exactly one job per task" (Forgejo pre-selects the job).
+  enforces "exactly one job per task" (Forgejo pre-selects the job), and
+  reads the job's `matrix`, `strategy` and `inputs` contexts from the task
+  (#22; `strategy.job-index`/`job-total` aren't in the task).
 
 `actions/` — internal/bundled actions used by some flows
 (`build-push/action.yml`, `cache/action.yml` + `main.sh`).

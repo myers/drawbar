@@ -883,8 +883,8 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		// itself (the snapshot cache's key and paths). Steps' scripts,
 		// env:, with: and if: are evaluated by the entrypoint as each step
 		// runs (#21).
-		evalEnv := expressions.BuildEnvironment(task, parsed.Env)
-		eval := expressions.NewEvaluator(evalEnv)
+		evalCtx := buildEvalContext(task, parsed)
+		eval := expressions.NewEvaluator(evalCtx.BuildEvalEnv())
 
 		// Resolve actions URL and token for action loading.
 		resolvedActionsURL := cfg.ActionsURL
@@ -1026,9 +1026,6 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			rep.Close(ctx, runnerv1.Result_RESULT_FAILURE)
 			return
 		}
-
-		// Build evaluation context for runtime if: conditions.
-		evalCtx := buildEvalContext(task, parsed.Env)
 
 		// ZFS snapshot cache: create PVC for cached paths (bind-mounted into /workspace).
 		snapshotPVCName := ""
@@ -1226,8 +1223,9 @@ func runShutdownRecovery(client kubernetes.Interface, snapMgr *snapshot.Manager,
 	}
 }
 
-// buildEvalContext creates a serializable evaluation context for the entrypoint.
-func buildEvalContext(task *runnerv1.Task, jobEnv map[string]string) *types.EvalContext {
+// buildEvalContext creates the job's serializable evaluation context, for
+// the entrypoint and the controller's own evaluation.
+func buildEvalContext(task *runnerv1.Task, job *workflow.ParsedJob) *types.EvalContext {
 	needs := make(map[string]exprparser.Needs)
 	for id, need := range task.GetNeeds() {
 		needs[id] = exprparser.Needs{
@@ -1236,11 +1234,14 @@ func buildEvalContext(task *runnerv1.Task, jobEnv map[string]string) *types.Eval
 		}
 	}
 	return &types.EvalContext{
-		GitHub:  expressions.BuildGithubContext(task),
-		Env:     jobEnv,
-		Secrets: task.GetSecrets(),
-		Vars:    task.GetVars(),
-		Needs:   needs,
+		GitHub:   expressions.BuildGithubContext(task),
+		Env:      job.Env,
+		Secrets:  task.GetSecrets(),
+		Vars:     task.GetVars(),
+		Needs:    needs,
+		Matrix:   job.Matrix,
+		Strategy: job.Strategy,
+		Inputs:   job.Inputs,
 	}
 }
 

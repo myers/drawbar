@@ -20,6 +20,7 @@ import (
 	"github.com/myers/drawbar/pkg/labels"
 	"github.com/myers/drawbar/pkg/server"
 	"github.com/myers/drawbar/pkg/types"
+	"github.com/myers/drawbar/pkg/workflow"
 	"github.com/nektos/act/pkg/exprparser"
 	"github.com/nektos/act/pkg/model"
 	"github.com/stretchr/testify/assert"
@@ -1321,4 +1322,47 @@ func TestInterpolateCacheInputs(t *testing.T) {
 	assert.Equal(t, []string{"target"}, paths)
 	assert.Equal(t, "${{ github.ref_name }}", out[1].Env["OTHER"])
 	assert.Equal(t, "k-${{ github.ref_name }}", steps[1].Env["INPUT_KEY"], "the spec itself is untouched")
+}
+
+// The controller's own evaluation (the snapshot cache's key and paths) and
+// the entrypoint's context see the matrix, strategy and inputs of the task
+// (#22).
+func TestBuildEvalContext_MatrixStrategyInputs(t *testing.T) {
+	payload := []byte(`on:
+  workflow_dispatch:
+    inputs:
+      who: {type: string}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [linux]
+    steps:
+      - run: true
+`)
+	ev, err := structpb.NewStruct(map[string]any{"inputs": map[string]any{"who": "octo"}})
+	require.NoError(t, err)
+	task := &runnerv1.Task{
+		WorkflowPayload: payload,
+		Context: &structpb.Struct{Fields: map[string]*structpb.Value{
+			"event_name": structpb.NewStringValue("workflow_dispatch"),
+			"event":      structpb.NewStructValue(ev),
+		}},
+	}
+	parsed, err := workflow.ParseTask(task)
+	require.NoError(t, err)
+	evalCtx := buildEvalContext(task, parsed)
+	assert.Equal(t, map[string]any{"os": "linux"}, evalCtx.Matrix)
+	assert.Equal(t, map[string]any{"who": "octo"}, evalCtx.Inputs)
+	assert.Equal(t, 4, evalCtx.Strategy["max-parallel"])
+
+	steps := []types.StepSpec{{Env: map[string]string{
+		"INPUT_KEY":  "k-${{ matrix.os }}-${{ inputs.who }}-${{ strategy.max-parallel }}",
+		"INPUT_PATH": "target-${{ matrix.os }}",
+	}}}
+	key, paths, _, err := extractCacheInfo(interpolateCacheInputs(steps, expressions.NewEvaluator(evalCtx.BuildEvalEnv())))
+	require.NoError(t, err)
+	assert.Equal(t, "k-linux-octo-4", key)
+	assert.Equal(t, []string{"target-linux"}, paths)
 }

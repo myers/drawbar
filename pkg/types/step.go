@@ -113,6 +113,11 @@ type EvalContext struct {
 	Secrets map[string]string           `json:"secrets"`
 	Vars    map[string]string           `json:"vars"`
 	Needs   map[string]exprparser.Needs `json:"needs"`
+	// Matrix, Strategy and Inputs are the job's matrix, strategy and
+	// inputs contexts (#22); see workflow.ParsedJob.
+	Matrix   map[string]any `json:"matrix,omitempty"`
+	Strategy map[string]any `json:"strategy,omitempty"`
+	Inputs   map[string]any `json:"inputs,omitempty"`
 }
 
 // BuildEvalEnv reconstructs an exprparser.EvaluationEnvironment from the serialized context.
@@ -122,14 +127,17 @@ func (c *EvalContext) BuildEvalEnv() *exprparser.EvaluationEnvironment {
 		needs[k] = v
 	}
 	return &exprparser.EvaluationEnvironment{
-		Github:  c.GitHub,
-		Env:     c.Env,
-		Secrets: c.Secrets,
-		Vars:    c.Vars,
-		Needs:   needs,
-		Steps:   make(map[string]*model.StepResult),
-		Job:     &model.JobContext{Status: "success"},
-		Runner:  map[string]any{"os": "linux", "arch": "x64", "name": "drawbar", "temp": "/tmp"},
+		Github:   c.GitHub,
+		Env:      c.Env,
+		Secrets:  c.Secrets,
+		Vars:     c.Vars,
+		Needs:    needs,
+		Matrix:   c.Matrix,
+		Strategy: c.Strategy,
+		Inputs:   c.Inputs,
+		Steps:    make(map[string]*model.StepResult),
+		Job:      &model.JobContext{Status: "success"},
+		Runner:   map[string]any{"os": "linux", "arch": "x64", "name": "drawbar", "temp": "/tmp"},
 	}
 }
 
