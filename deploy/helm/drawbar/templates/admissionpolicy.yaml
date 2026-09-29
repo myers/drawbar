@@ -1,8 +1,9 @@
 {{- if .Values.jobAdmissionPolicy.enabled }}
 {{- $ns := include "drawbar.jobNamespace" . }}
+{{- $jobNamespaces := include "drawbar.jobNamespaces" . | fromJsonArray }}
 {{- $name := printf "%s-%s-deny-host-access" (include "drawbar.fullname" .) $ns }}
 {{- /*
-Deny host access to every pod in the job namespace (drawbar#10): the host
+Deny host access to every pod in the job namespaces (drawbar#10): the host
 network, PID and IPC namespaces, hostPorts, and a non-Default procMount, in
 containers, initContainers and ephemeralContainers alike.
 
@@ -10,14 +11,15 @@ A job pod runs whatever the workflow says. With hostNetwork it reaches
 everything bound to the node's own interfaces (the k3s supervisor, the
 kubelet, local exporters) and can sniff pod traffic on the bridge. drawbar's
 builder never sets any of these, so the policy denies nothing drawbar makes;
-it stands in for PSS baseline, which the job namespace may not enforce (on
-gir it is labelled enforce: privileged for Gitea's hostPath).
+it stands in for PSS baseline where the namespace doesn't enforce it (the
+BuildKit one, or a job namespace shared with other workloads), and backs it
+up where it does.
 
 Scoped by namespace, not by pod label: the controller may create any Job in
 the job namespace, so a label it sets proves nothing about who built the pod.
-The cost is that it also covers the namespace's other pods (Gitea and friends
-on gir); none of them use the host network, PID, IPC or ports today. Turn it
-off here if yours must, and scope that workload elsewhere.
+The cost is that it also covers the namespace's other pods, if the job
+namespace is shared; turn it off here if one of them must use these, and
+scope that workload elsewhere.
 
 Cluster-scoped, so installing the chart needs rights to create
 ValidatingAdmissionPolicies. The name carries the job namespace so releases
@@ -73,6 +75,122 @@ spec:
   validationActions: [Deny, Audit]
   matchResources:
     namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: {{ toJson $jobNamespaces }}
+{{- $bkNS := include "drawbar.buildkitJobNamespace" . }}
+{{- if ne $bkNS $ns }}
+{{- $bkName := printf "%s-%s-buildkit-only" (include "drawbar.fullname" .) $bkNS }}
+{{- /*
+Pod Security baseline, minus one exception, for the BuildKit job namespace
+(#18). That namespace can't enforce baseline because a moby/buildkit
+service needs Unconfined seccomp (rootlesskit creates user namespaces,
+which RuntimeDefault blocks). PSA has no per-container exceptions, so it is
+labelled privileged, and this policy puts back what baseline would check
+that the host-access policy above doesn't:
+
+  - Unconfined seccomp only on a container running Docker Hub's
+    moby/buildkit (the image isBuildKitImage matches), never on the pod or
+    any other container;
+  - the pod runs in a user namespace (hostUsers: false), as BuildJob always
+    sets, so Unconfined never runs with the host's uids;
+  - no privileged containers, hostPath volumes, capabilities beyond
+    baseline's list, Unconfined AppArmor, SELinux user/role/type changes,
+    sysctls, or Windows hostProcess.
+
+Like the policy above it is scoped by namespace: anything holding the
+controller's token can create Jobs here, so a pod label would prove nothing.
+*/}}
+{{- $bkImage := "^((docker[.]io|index[.]docker[.]io|registry-1[.]docker[.]io)/)?moby/buildkit(:[^/@]+)?(@sha256:[0-9a-f]{64})?$" }}
+{{- $baselineCaps := list "AUDIT_WRITE" "CHOWN" "DAC_OVERRIDE" "FOWNER" "FSETID" "KILL" "MKNOD" "NET_BIND_SERVICE" "SETFCAP" "SETGID" "SETPCAP" "SETUID" "SYS_CHROOT" | toJson }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $bkName }}
+  labels:
+    app.kubernetes.io/name: drawbar
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  variables:
+    - name: podSeccompUnconfined
+      expression: >-
+        has(object.spec.securityContext) && has(object.spec.securityContext.seccompProfile) &&
+        object.spec.securityContext.seccompProfile.type == "Unconfined"
+  validations:
+    - expression: "has(object.spec.hostUsers) && object.spec.hostUsers == false"
+      message: "pods in the drawbar BuildKit namespace must set hostUsers: false"
+      reason: Forbidden
+    - expression: "!variables.podSeccompUnconfined"
+      message: "pod-level Unconfined seccomp is not allowed in the drawbar BuildKit namespace"
+      reason: Forbidden
+    - expression: >-
+        object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.seccompProfile) ||
+          c.securityContext.seccompProfile.type != "Unconfined" || c.image.matches('{{ $bkImage }}')) &&
+        (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.securityContext) || !has(c.securityContext.seccompProfile) ||
+          c.securityContext.seccompProfile.type != "Unconfined" || c.image.matches('{{ $bkImage }}'))) &&
+        (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, !has(c.securityContext) || !has(c.securityContext.seccompProfile) ||
+          c.securityContext.seccompProfile.type != "Unconfined"))
+      message: "Unconfined seccomp is only allowed on a moby/buildkit container"
+      reason: Forbidden
+    - expression: >-
+        object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || c.securityContext.privileged == false) &&
+        (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || c.securityContext.privileged == false)) &&
+        (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || c.securityContext.privileged == false))
+      message: "privileged containers are not allowed in the drawbar BuildKit namespace"
+      reason: Forbidden
+    - expression: "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"
+      message: "hostPath volumes are not allowed in the drawbar BuildKit namespace"
+      reason: Forbidden
+    - expression: >-
+        object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) ||
+          c.securityContext.capabilities.add.all(k, k in {{ $baselineCaps }})) &&
+        (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) ||
+          c.securityContext.capabilities.add.all(k, k in {{ $baselineCaps }}))) &&
+        (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, !has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) ||
+          c.securityContext.capabilities.add.all(k, k in {{ $baselineCaps }})))
+      message: "only Pod Security baseline's capabilities may be added in the drawbar BuildKit namespace"
+      reason: Forbidden
+    - expression: >-
+        (!has(object.spec.securityContext) || !has(object.spec.securityContext.appArmorProfile) || object.spec.securityContext.appArmorProfile.type != "Unconfined") &&
+        object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.appArmorProfile) || c.securityContext.appArmorProfile.type != "Unconfined") &&
+        (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.securityContext) || !has(c.securityContext.appArmorProfile) || c.securityContext.appArmorProfile.type != "Unconfined")) &&
+        (!has(object.metadata.annotations) || object.metadata.annotations.all(k, !k.startsWith("container.apparmor.security.beta.kubernetes.io/") || object.metadata.annotations[k] != "unconfined"))
+      message: "Unconfined AppArmor is not allowed in the drawbar BuildKit namespace"
+      reason: Forbidden
+    - expression: >-
+        (!has(object.spec.securityContext) || !has(object.spec.securityContext.seLinuxOptions)) &&
+        object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.seLinuxOptions)) &&
+        (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.securityContext) || !has(c.securityContext.seLinuxOptions)))
+      message: "seLinuxOptions are not allowed in the drawbar BuildKit namespace"
+      reason: Forbidden
+    - expression: >-
+        (!has(object.spec.securityContext) || ((!has(object.spec.securityContext.sysctls) || size(object.spec.securityContext.sysctls) == 0) &&
+          (!has(object.spec.securityContext.windowsOptions) || !has(object.spec.securityContext.windowsOptions.hostProcess) || object.spec.securityContext.windowsOptions.hostProcess == false)))
+      message: "sysctls and hostProcess are not allowed in the drawbar BuildKit namespace"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $bkName }}
+  labels:
+    app.kubernetes.io/name: drawbar
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  policyName: {{ $bkName }}
+  validationActions: [Deny, Audit]
+  matchResources:
+    namespaceSelector:
       matchLabels:
-        kubernetes.io/metadata.name: {{ $ns }}
+        kubernetes.io/metadata.name: {{ $bkNS }}
+{{- end }}
 {{- end }}

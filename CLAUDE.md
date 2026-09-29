@@ -211,8 +211,19 @@ exists.
     secret attached): every workflow could pull whatever it can read.
   - Exception: a `moby/buildkit` service (exact Docker Hub repository,
     `isBuildKitImage`) runs Unconfined seccomp with privilege escalation
-    for rootlesskit. That is why the job namespace can't enforce PSA
-    `baseline` yet (see #4).
+    for rootlesskit. Such jobs go to `runner.buildkitJobNamespace`
+    (`--buildkit-job-namespace`), so the job namespace can enforce PSA
+    `baseline` (#18). The BuildKit namespace is PSA `privileged`, and the
+    chart's `<fullname>-<ns>-buildkit-only` ValidatingAdmissionPolicy puts
+    the rest of baseline back there (Unconfined only on a moby/buildkit
+    container, `hostUsers: false` required). Keep its image regex in step
+    with `isBuildKitImage`.
+- **Namespaces** (#18): the controller runs in the release namespace
+  (credentials Secret, cache PVC); jobs run in `--job-namespace` and
+  `--buildkit-job-namespace`. `--legacy-job-namespaces` are only swept
+  (orphaned Jobs and PVCs at startup, snapshot GC hourly), never written.
+  Snapshots are per namespace: a PVC can only be restored from a
+  VolumeSnapshot in its own namespace.
 - **Controller/entrypoint boundary**: anything crossing it goes through
   `pkg/types` (`Manifest`, `ManifestStep`, `EvalContext`, `StateEvent`,
   `StepResult`) and is JSON. Don't pass Go structs across by other means.

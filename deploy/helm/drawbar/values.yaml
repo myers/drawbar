@@ -38,6 +38,18 @@ runner:
   gitCloneUrl: ""  # artifact API base for job pods; defaults to server.url; must be https if server.url is
   aptProxyUrl: ""  # injected into job pods as http_proxy, e.g. an apt-cacher-ng
   jobNamespace: ""  # defaults to release namespace
+  # Jobs with a moby/buildkit service run here instead (default: the job
+  # namespace). BuildKit's rootlesskit needs Unconfined seccomp, which Pod
+  # Security baseline rejects; a namespace of their own lets jobNamespace
+  # enforce baseline for every other job. See jobNamespaces.
+  buildkitJobNamespace: ""
+  # Namespaces jobs used to run in, after a move to a new jobNamespace. The
+  # controller never creates anything there; it gets a cleanup-only Role,
+  # sweeps orphaned Jobs and their cache PVCs at startup, and lets old
+  # workspace snapshots age out by snapshot.retentionDays. Drop the entry
+  # once `kubectl get jobs,pvc,volumesnapshots -l
+  # app.kubernetes.io/managed-by=drawbar` there is empty.
+  legacyJobNamespaces: []
 
   # Caps on each job pod's runner container, where the steps run. Empty = no
   # limit. Without a CPU cap, cargo/make/test runners size themselves to every
@@ -139,25 +151,89 @@ snapshot:
 log:
   level: info
 
-# A ResourceQuota on the PVCs of one StorageClass in the job namespace: a
+# A ResourceQuota on the PVCs of one StorageClass in each job namespace: a
 # backstop for workspace PVCs (snapshot.size each) that leak, e.g. when the
 # node dies mid-job. Only claims of that StorageClass count, so it does not
 # touch other workloads sharing the namespace unless they use the same
 # class. Past the quota a job runs without its snapshot cache rather than
-# failing. Size it for the cache PVC plus capacity x snapshot.size, with room
-# for a leaked claim or two.
+# failing. Size it for capacity x snapshot.size (plus the cache PVC if it is
+# in the job namespace), with room for a leaked claim or two.
 storageQuota:
   enabled: false
   storageClass: ""          # defaults to snapshot.storageClass
   requestsStorage: ""       # e.g. "305Gi"
   persistentVolumeClaims: ""  # e.g. "4"
 
+# Create runner.jobNamespace and runner.buildkitJobNamespace, each labelled
+# for Pod Security admission (templates/namespace.yaml). Both must differ
+# from the release namespace. Jobs pull drawbar's own image with no pull
+# secret (see jobServiceAccount), so the namespaces need none.
+jobNamespaces:
+  create: false
+  # Every job without a BuildKit service. drawbar's job pods meet baseline;
+  # restricted flags the runner (it adds capabilities for package managers
+  # and may run as root), so it only warns and audits.
+  podSecurity:
+    enforce: baseline
+    warn: restricted
+    audit: restricted
+  # Jobs with a moby/buildkit service. Baseline would reject its Unconfined
+  # seccomp, so enforce is privileged, and jobAdmissionPolicy's buildkit-only
+  # policy enforces the rest of baseline there.
+  buildkitPodSecurity:
+    enforce: privileged
+    warn: baseline
+    audit: baseline
+
+# A default-deny NetworkPolicy for each job namespace
+# (templates/networkpolicy.yaml): no ingress; egress to DNS, the artifact
+# cache, extraEgress and, if internet.enabled, any address outside
+# internet.except. Only matters where the cluster enforces NetworkPolicy.
+networkPolicy:
+  enabled: false
+  dns:
+    namespace: kube-system
+    podLabels:
+      k8s-app: kube-dns
+  internet:
+    enabled: true
+    # Private and special ranges: the node, pod and Service networks and
+    # the LAN stay out of reach.
+    except:
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - 100.64.0.0/10
+      - 169.254.0.0/16
+      - 127.0.0.0/8
+  # More egress rules, verbatim (NetworkPolicyEgressRule), e.g. an apt proxy
+  # in another namespace. Select pods, not Services.
+  extraEgress: []
+
+# A LimitRange in each job namespace (templates/limitrange.yaml): defaults
+# for a container without limits, and a per-container max. Keep max at or
+# above runner.jobResources and runner.serviceResources, or jobs are refused.
+jobLimitRange:
+  enabled: false
+  default: {}         # e.g. {cpu: "2", memory: 4Gi, ephemeral-storage: 10Gi}
+  defaultRequest: {}  # e.g. {cpu: 100m, memory: 128Mi, ephemeral-storage: 64Mi}
+  max: {}             # e.g. {cpu: "10", memory: 32Gi, ephemeral-storage: 50Gi}
+
+# A compute ResourceQuota in each job namespace: the most all its job pods
+# may claim together, e.g. {limits.cpu: "32", limits.memory: 96Gi, pods: "4"}.
+# Size it for runner.capacity jobs with their services.
+jobComputeQuota:
+  enabled: false
+  hard: {}
+
 # A ValidatingAdmissionPolicy (+ binding) denying hostNetwork, hostPID,
 # hostIPC, hostPorts and a non-Default procMount to every pod in the job
-# namespace (drawbar#10). drawbar's jobs use none of them; a workflow must not
-# be able to either. It covers the namespace's other pods too, and it is
+# namespaces (drawbar#10). drawbar's jobs use none of them; a workflow must
+# not be able to either. It covers the namespaces' other pods too, and it is
 # cluster-scoped, so installing it needs rights on
-# validatingadmissionpolicies. See templates/admissionpolicy.yaml.
+# validatingadmissionpolicies. With a separate runner.buildkitJobNamespace it
+# adds a second policy there: Pod Security baseline except Unconfined seccomp
+# on a moby/buildkit container (#18). See templates/admissionpolicy.yaml.
 jobAdmissionPolicy:
   enabled: true
 

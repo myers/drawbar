@@ -58,6 +58,15 @@ type cliFlags struct {
 	SecretNamespace string
 	Kubeconfig      string
 	JobNamespace    string
+	// BuildKitJobNamespace, when set, is where jobs with a moby/buildkit
+	// service run: the one job shape that needs an exception to Pod
+	// Security baseline (#18).
+	BuildKitJobNamespace string
+	// LegacyJobNamespaces are namespaces jobs used to run in. The
+	// controller never creates anything there; it only sweeps orphaned
+	// jobs at startup and garbage-collects old snapshots, so a move to a
+	// new job namespace leaves nothing behind.
+	LegacyJobNamespaces []string
 }
 
 // parseFlags registers and parses flags on the given FlagSet.
@@ -69,10 +78,61 @@ func parseFlags(fs *flag.FlagSet, args []string) (*cliFlags, error) {
 	fs.StringVar(&f.SecretNamespace, "secret-namespace", "", "k8s namespace for credential Secret (default: current namespace)")
 	fs.StringVar(&f.Kubeconfig, "kubeconfig", "", "path to kubeconfig (for out-of-cluster dev)")
 	fs.StringVar(&f.JobNamespace, "job-namespace", "", "k8s namespace for job pods (default: same as credential namespace)")
+	fs.StringVar(&f.BuildKitJobNamespace, "buildkit-job-namespace", "", "k8s namespace for jobs with a moby/buildkit service (default: the job namespace)")
+	legacy := fs.String("legacy-job-namespaces", "", "comma-separated namespaces jobs used to run in; only swept for orphaned jobs and expired snapshots")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
+	f.LegacyJobNamespaces = splitNamespaces(*legacy)
 	return f, nil
+}
+
+// splitNamespaces splits a comma-separated namespace list, dropping blanks.
+func splitNamespaces(s string) []string {
+	var out []string
+	for _, ns := range strings.Split(s, ",") {
+		if ns = strings.TrimSpace(ns); ns != "" {
+			out = append(out, ns)
+		}
+	}
+	return out
+}
+
+// jobNamespaces is the controller's namespace layout (#18): Jobs go to
+// Default, or to BuildKit when they carry a moby/buildkit service; Legacy
+// namespaces only ever see cleanup.
+type jobNamespaces struct {
+	Default  string
+	BuildKit string
+	Legacy   []string
+}
+
+// forServices returns the namespace a job with these services runs in.
+func (n jobNamespaces) forServices(services []k8s.ServiceSpec) string {
+	if n.BuildKit == "" {
+		return n.Default
+	}
+	for _, s := range services {
+		if isBuildKitImage(s.Image) {
+			return n.BuildKit
+		}
+	}
+	return n.Default
+}
+
+// all lists every namespace to sweep: where jobs run, then legacy ones,
+// without duplicates.
+func (n jobNamespaces) all() []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, ns := range append([]string{n.Default, n.BuildKit}, n.Legacy...) {
+		if ns == "" || seen[ns] {
+			continue
+		}
+		seen[ns] = true
+		out = append(out, ns)
+	}
+	return out
 }
 
 // resolveNamespace returns explicit if non-empty, otherwise fallback.
@@ -137,6 +197,7 @@ func main() {
 	}
 
 	jobNS := resolveNamespace(flags.JobNamespace, k8sNamespace)
+	buildkitNS := resolveNamespace(flags.BuildKitJobNamespace, jobNS)
 	store := createStore(flags.CredentialFile, k8sClient, k8sNamespace, flags.SecretName)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
@@ -148,6 +209,7 @@ func main() {
 		store:      store,
 		labels:     parsedLabels,
 		namespace:  jobNS,
+		namespaces: jobNamespaces{Default: jobNS, BuildKit: buildkitNS, Legacy: flags.LegacyJobNamespaces},
 		logger:     logger,
 	}); err != nil {
 		slog.Error("fatal error", "error", err)
@@ -162,6 +224,9 @@ type runDeps struct {
 	store      server.CredentialStore
 	labels     labels.Labels
 	namespace  string
+	// namespaces, when its Default is set, overrides namespace with the
+	// full layout (BuildKit and legacy namespaces).
+	namespaces jobNamespaces
 	logger     *slog.Logger
 	watchCfg   k8s.WatchConfig // optional; zero value uses defaults
 }
@@ -180,6 +245,11 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 			return fmt.Errorf("setting up cache tokens: %w", err)
 		}
 		cacheIssuer = iss
+	}
+
+	nss := deps.namespaces
+	if nss.Default == "" {
+		nss = jobNamespaces{Default: deps.namespace}
 	}
 
 	// Register or reconnect.
@@ -216,7 +286,7 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 		snapMgr = &snapshot.Manager{
 			K8sClient:      deps.k8sClient,
 			SnapshotClient: snapClient,
-			Namespace:      deps.namespace,
+			Namespace:      nss.Default,
 			SnapshotClass:  cfg.Snapshot.Class,
 			StorageClass:   cfg.Snapshot.StorageClass,
 			PVCSize:        cfg.Snapshot.Size,
@@ -238,11 +308,15 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					deleted, err := snapMgr.GarbageCollect(ctx)
-					if err != nil {
-						slog.Warn("snapshot GC error", "error", err)
-					} else if deleted > 0 {
-						slog.Info("snapshot GC completed", "deleted", deleted)
+					// Legacy namespaces too: their snapshots age out
+					// by the same retention once no job writes there.
+					for _, ns := range nss.all() {
+						deleted, err := snapMgr.InNamespace(ns).GarbageCollect(ctx)
+						if err != nil {
+							slog.Warn("snapshot GC error", "namespace", ns, "error", err)
+						} else if deleted > 0 {
+							slog.Info("snapshot GC completed", "namespace", ns, "deleted", deleted)
+						}
 					}
 				}
 			}
@@ -291,7 +365,7 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 		K8sClient:        deps.k8sClient,
 		ServerClient:     serverClient,
 		Labels:           deps.labels,
-		Namespace:        deps.namespace,
+		Namespace:        nss.Default,
 		Timeout:          cfg.Runner.Timeout,
 		GitCloneURL:      cfg.Runner.GitCloneURL,
 		ActionsURL:       cfg.Runner.ActionsURL,
@@ -308,6 +382,7 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 		SeccompProfile:   corev1.SeccompProfileType(cfg.Runner.SeccompProfile),
 
 		JobServiceAccount: cfg.Runner.JobServiceAccount,
+		BuildKitNamespace: nss.BuildKit,
 	})
 
 	// Create poller.
@@ -320,8 +395,12 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 		deps.logger,
 	)
 
-	// Clean up orphaned jobs.
-	cleanupOrphanedJobs(ctx, deps.k8sClient, deps.namespace)
+	// Clean up orphaned jobs, in every namespace jobs run or used to run
+	// in: after a move, jobs a previous controller left in the old one are
+	// orphans too.
+	for _, ns := range nss.all() {
+		cleanupOrphanedJobs(ctx, deps.k8sClient, ns)
+	}
 
 	// Start health server. Liveness reflects poll-loop liveness so kubelet
 	// can restart the pod if Run() wedges (see bug 007).
@@ -337,7 +416,9 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 	)
 
 	slog.Info("runner is online, polling for tasks",
-		"job_namespace", deps.namespace,
+		"job_namespace", nss.Default,
+		"buildkit_job_namespace", nss.BuildKit,
+		"legacy_job_namespaces", nss.Legacy,
 		"poll_staleness_threshold", pollStaleness,
 		"success_fetch_staleness_threshold", successFetchStaleness,
 		"shutdown_timeout", cfg.Runner.ShutdownTimeout,
@@ -760,6 +841,11 @@ type TaskHandlerConfig struct {
 	// JobServiceAccount is each job pod's ServiceAccount (empty = the
 	// namespace default).
 	JobServiceAccount string
+	// BuildKitNamespace is where jobs with a moby/buildkit service run
+	// (empty = Namespace). BuildKit needs Unconfined seccomp, which Pod
+	// Security baseline rejects, so the namespace for everything else can
+	// enforce baseline (#18).
+	BuildKitNamespace string
 }
 
 // makeTaskHandler returns a TaskHandler that executes workflow jobs as k8s Jobs.
@@ -853,6 +939,16 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			slog.Info("configured services", "count", len(services))
 		}
 
+		// Where this job runs: a BuildKit job goes to its own namespace,
+		// everything else to the one that can enforce Pod Security
+		// baseline (#18). The job's secrets, snapshots and cache PVC live
+		// there with it.
+		ns := jobNamespaces{Default: cfg.Namespace, BuildKit: cfg.BuildKitNamespace}.forServices(services)
+		snapMgr := cfg.SnapshotManager
+		if snapMgr != nil {
+			snapMgr = snapMgr.InNamespace(ns)
+		}
+
 		// Build base env (shared across all steps via manifest).
 		baseEnv := make(map[string]string)
 
@@ -923,7 +1019,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		// The job can print what it was given, so its values are masked like
 		// the forge's secrets (#14). A secret the controller cannot read is
 		// one it cannot mask: fail the job rather than run it unmasked.
-		if err := maskJobSecrets(ctx, cfg.K8sClient, cfg.Namespace, secretMounts, rep); err != nil {
+		if err := maskJobSecrets(ctx, cfg.K8sClient, ns, secretMounts, rep); err != nil {
 			slog.Error("failed to read job secrets for log masking", "task_id", task.GetId(), "error", err)
 			rep.AddLog(fmt.Sprintf("Failed to read job secrets for log masking: %v", err))
 			rep.Close(ctx, runnerv1.Result_RESULT_FAILURE)
@@ -941,7 +1037,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		// job's own ref, then the PR base, then the default branch; write
 		// only under the job's own ref, so a PR never feeds main (issue #3).
 		snapScope := cacheScope(taskCtx)
-		if cfg.SnapshotManager != nil {
+		if snapMgr != nil {
 			var restoreKeys []string
 			var extractErr error
 			snapshotCacheKey, snapshotPaths, restoreKeys, extractErr = extractCacheInfo(steps)
@@ -954,7 +1050,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 				slog.Warn("no repository or ref in task context; snapshot cache disabled for this job", "task_id", task.GetId())
 			} else if snapshotCacheKey != "" && len(snapshotPaths) > 0 {
 				pvcName := fmt.Sprintf("cache-%d", task.GetId())
-				snap, err := cfg.SnapshotManager.FindSnapshot(ctx, snapScope.Repo, snapScope.ReadRefs, snapshotCacheKey, restoreKeys)
+				snap, err := snapMgr.FindSnapshot(ctx, snapScope.Repo, snapScope.ReadRefs, snapshotCacheKey, restoreKeys)
 				if err != nil {
 					slog.Warn("snapshot lookup failed", "error", err)
 				}
@@ -963,9 +1059,9 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 				// occurred while a task was running (bug 018, finding B).
 				taskIDLabel := snapshot.WithLabel("drawbar.dev/task-id", fmt.Sprintf("%d", task.GetId()))
 				if snap != nil {
-					_, err = cfg.SnapshotManager.CreatePVCFromSnapshot(ctx, snap, pvcName, taskIDLabel)
+					_, err = snapMgr.CreatePVCFromSnapshot(ctx, snap, pvcName, taskIDLabel)
 				} else {
-					_, err = cfg.SnapshotManager.CreateEmptyPVC(ctx, pvcName, taskIDLabel)
+					_, err = snapMgr.CreateEmptyPVC(ctx, pvcName, taskIDLabel)
 				}
 				if err != nil {
 					slog.Warn("failed to create snapshot cache PVC", "error", err)
@@ -981,7 +1077,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			TaskID:           task.GetId(),
 			RunID:            runID,
 			JobName:          parsed.JobID,
-			Namespace:        cfg.Namespace,
+			Namespace:        ns,
 			Image:            image,
 			ControllerImage:  cfg.ControllerImage,
 			Steps:            steps,
@@ -1026,7 +1122,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			return
 		}
 
-		slog.Info("created k8s job", "job", created.Name, "namespace", cfg.Namespace)
+		slog.Info("created k8s job", "job", created.Name, "namespace", ns)
 
 		// Watch and stream.
 		watchCfg := cfg.WatchConfig
@@ -1035,7 +1131,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		}
 		debugEnabled := task.GetSecrets()["ACTIONS_STEP_DEBUG"] == "true"
 		watchCfg.CommandProc = reporter.NewCommandProcessor(rep, debugEnabled)
-		result, err := k8s.WatchJob(ctx, cfg.K8sClient, cfg.Namespace, created.Name, rep, watchCfg)
+		result, err := k8s.WatchJob(ctx, cfg.K8sClient, ns, created.Name, rep, watchCfg)
 		if err != nil {
 			// The error can carry a failing container's last log lines
 			// (formatPodFailure): mask it for the controller log too (#14).
@@ -1050,7 +1146,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		// context. The 5s budget matches the chart's terminationGracePeriodSeconds
 		// buffer (shutdown_timeout + 5s).
 		if ctx.Err() != nil {
-			runShutdownRecovery(cfg, task.GetId(), created.Name, rep, snapshotPVCName)
+			runShutdownRecovery(cfg.K8sClient, snapMgr, ns, task.GetId(), created.Name, rep, snapshotPVCName)
 			slog.Info("task completed", "task_id", task.GetId(), "result", runnerv1.Result_RESULT_FAILURE, "reason", "shutdown")
 			return
 		}
@@ -1061,18 +1157,18 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		}
 
 		// ZFS snapshot cache: snapshot on success, always delete PVC.
-		if snapshotPVCName != "" && cfg.SnapshotManager != nil {
+		if snapshotPVCName != "" && snapMgr != nil {
 			if result == runnerv1.Result_RESULT_SUCCESS && snapshotCacheKey != "" {
 				snapName := fmt.Sprintf("snap-%d", task.GetId())
-				if _, err := cfg.SnapshotManager.SnapshotPVC(ctx, snapshotPVCName, snapName, snapScope.Repo, snapScope.Ref, snapshotCacheKey); err != nil {
+				if _, err := snapMgr.SnapshotPVC(ctx, snapshotPVCName, snapName, snapScope.Repo, snapScope.Ref, snapshotCacheKey); err != nil {
 					slog.Warn("failed to snapshot cache", "error", err)
 				} else {
-					if err := cfg.SnapshotManager.WaitForSnapshot(ctx, snapName); err != nil {
+					if err := snapMgr.WaitForSnapshot(ctx, snapName); err != nil {
 						slog.Warn("snapshot not ready", "error", err)
 					}
 				}
 			}
-			if err := cfg.SnapshotManager.DeletePVC(ctx, snapshotPVCName); err != nil {
+			if err := snapMgr.DeletePVC(ctx, snapshotPVCName); err != nil {
 				slog.Warn("failed to delete cache PVC", "error", err)
 			}
 		}
@@ -1096,7 +1192,7 @@ func reportFailure(ctx context.Context, client *server.Client, task *runnerv1.Ta
 // using a fresh Background-rooted context (the handler ctx is dead, so
 // any derivative would be cancelled too). The defer recover() prevents a
 // panic here from crashing sibling handlers' drain.
-func runShutdownRecovery(cfg TaskHandlerConfig, taskID int64, jobName string, rep *reporter.Reporter, snapshotPVCName string) {
+func runShutdownRecovery(client kubernetes.Interface, snapMgr *snapshot.Manager, namespace string, taskID int64, jobName string, rep *reporter.Reporter, snapshotPVCName string) {
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Error("panic in shutdown recovery", "task_id", taskID, "panic", r)
@@ -1113,16 +1209,16 @@ func runShutdownRecovery(cfg TaskHandlerConfig, taskID int64, jobName string, re
 	}
 
 	propagation := metav1.DeletePropagationForeground
-	if err := cfg.K8sClient.BatchV1().Jobs(cfg.Namespace).Delete(
+	if err := client.BatchV1().Jobs(namespace).Delete(
 		shutdownReportCtx, jobName,
 		metav1.DeleteOptions{PropagationPolicy: &propagation},
 	); err != nil {
 		slog.Warn("shutdown recovery: job delete failed",
-			"task_id", taskID, "job", jobName, "namespace", cfg.Namespace, "error", err)
+			"task_id", taskID, "job", jobName, "namespace", namespace, "error", err)
 	}
 
-	if snapshotPVCName != "" && cfg.SnapshotManager != nil {
-		if err := cfg.SnapshotManager.DeletePVC(shutdownReportCtx, snapshotPVCName); err != nil {
+	if snapshotPVCName != "" && snapMgr != nil {
+		if err := snapMgr.DeletePVC(shutdownReportCtx, snapshotPVCName); err != nil {
 			slog.Warn("shutdown recovery: snapshot PVC delete failed",
 				"task_id", taskID, "pvc", snapshotPVCName, "error", err)
 		}

@@ -43,6 +43,10 @@ spec:
           args:
             - --config=/config/config.yaml
             - --job-namespace={{ include "drawbar.jobNamespace" . }}
+            - --buildkit-job-namespace={{ include "drawbar.buildkitJobNamespace" . }}
+            {{- with .Values.runner.legacyJobNamespaces }}
+            - --legacy-job-namespaces={{ join "," . }}
+            {{- end }}
             - --secret-name={{ include "drawbar.credentialsSecretName" . }}
           env:
             - name: CONTROLLER_IMAGE

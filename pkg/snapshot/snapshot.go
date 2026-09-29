@@ -53,6 +53,15 @@ type Manager struct {
 	RetentionDays  int    // snapshots older than this are GC'd
 }
 
+// InNamespace returns a copy of m that works in namespace ns. Snapshots
+// and the PVCs restored from them must share a namespace, so each job
+// namespace has its own snapshot cache (#18).
+func (m *Manager) InNamespace(ns string) *Manager {
+	c := *m
+	c.Namespace = ns
+	return &c
+}
+
 // HashCacheKey returns a k8s-label-safe hash of a cache key string.
 // Labels are limited to 63 chars; we use a truncated SHA256.
 func HashCacheKey(key string) string {

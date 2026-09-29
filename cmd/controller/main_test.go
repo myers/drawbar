@@ -994,6 +994,8 @@ func TestParseFlags_Defaults(t *testing.T) {
 	assert.Equal(t, "", f.SecretNamespace)
 	assert.Equal(t, "", f.Kubeconfig)
 	assert.Equal(t, "", f.JobNamespace)
+	assert.Equal(t, "", f.BuildKitJobNamespace)
+	assert.Empty(t, f.LegacyJobNamespaces)
 }
 
 func TestParseFlags_AllSet(t *testing.T) {
@@ -1005,6 +1007,8 @@ func TestParseFlags_AllSet(t *testing.T) {
 		"-secret-namespace", "runner-ns",
 		"-kubeconfig", "/home/user/.kube/config",
 		"-job-namespace", "jobs",
+		"-buildkit-job-namespace", "jobs-buildkit",
+		"-legacy-job-namespaces", "gitea, old-jobs,,",
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "/etc/runner.yaml", f.ConfigPath)
@@ -1013,6 +1017,8 @@ func TestParseFlags_AllSet(t *testing.T) {
 	assert.Equal(t, "runner-ns", f.SecretNamespace)
 	assert.Equal(t, "/home/user/.kube/config", f.Kubeconfig)
 	assert.Equal(t, "jobs", f.JobNamespace)
+	assert.Equal(t, "jobs-buildkit", f.BuildKitJobNamespace)
+	assert.Equal(t, []string{"gitea", "old-jobs"}, f.LegacyJobNamespaces)
 }
 
 func TestParseFlags_UnknownFlag(t *testing.T) {
@@ -1273,4 +1279,26 @@ func TestExtractCacheInfo_NoCacheStep(t *testing.T) {
 	if key != "" || len(paths) != 0 {
 		t.Errorf("expected empty result, got key=%q paths=%v", key, paths)
 	}
+}
+
+// --- jobNamespaces (#18) ---
+
+func TestJobNamespaces_ForServices(t *testing.T) {
+	nss := jobNamespaces{Default: "jobs", BuildKit: "jobs-buildkit"}
+	assert.Equal(t, "jobs", nss.forServices(nil))
+	assert.Equal(t, "jobs", nss.forServices([]k8s.ServiceSpec{{Name: "db", Image: "postgres:16"}}))
+	assert.Equal(t, "jobs-buildkit", nss.forServices([]k8s.ServiceSpec{
+		{Name: "db", Image: "postgres:16"},
+		{Name: "buildkit", Image: "moby/buildkit:rootless"},
+	}))
+	// Only the real image gets the exception, so only it moves.
+	assert.Equal(t, "jobs", nss.forServices([]k8s.ServiceSpec{{Name: "bk", Image: "evil.example/moby/buildkit:rootless"}}))
+	// No BuildKit namespace: BuildKit jobs stay in the job namespace.
+	assert.Equal(t, "jobs", jobNamespaces{Default: "jobs"}.forServices([]k8s.ServiceSpec{{Name: "bk", Image: "moby/buildkit:rootless"}}))
+}
+
+func TestJobNamespaces_All(t *testing.T) {
+	assert.Equal(t, []string{"jobs", "jobs-buildkit", "gitea"},
+		jobNamespaces{Default: "jobs", BuildKit: "jobs-buildkit", Legacy: []string{"gitea", "jobs"}}.all())
+	assert.Equal(t, []string{"jobs"}, jobNamespaces{Default: "jobs", BuildKit: "jobs"}.all())
 }

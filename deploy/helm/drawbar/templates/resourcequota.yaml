@@ -6,20 +6,49 @@
 {{- if not (or .Values.storageQuota.requestsStorage .Values.storageQuota.persistentVolumeClaims) }}
 {{- fail "storageQuota.enabled needs requestsStorage or persistentVolumeClaims" }}
 {{- end }}
+{{- range $ns := include "drawbar.jobNamespaces" . | fromJsonArray }}
+---
 apiVersion: v1
 kind: ResourceQuota
 metadata:
-  name: {{ include "drawbar.fullname" . }}-storage
-  namespace: {{ include "drawbar.jobNamespace" . }}
+  name: {{ include "drawbar.fullname" $ }}-storage
+  namespace: {{ $ns }}
   labels:
     app.kubernetes.io/name: drawbar
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
 spec:
   hard:
-    {{- with .Values.storageQuota.requestsStorage }}
+    {{- with $.Values.storageQuota.requestsStorage }}
     {{ $class }}.storageclass.storage.k8s.io/requests.storage: {{ . | quote }}
     {{- end }}
-    {{- with .Values.storageQuota.persistentVolumeClaims }}
+    {{- with $.Values.storageQuota.persistentVolumeClaims }}
     {{ $class }}.storageclass.storage.k8s.io/persistentvolumeclaims: {{ . | quote }}
     {{- end }}
+{{- end }}
+{{- end }}
+{{- if .Values.jobComputeQuota.enabled }}
+{{- if not .Values.jobComputeQuota.hard }}
+{{- fail "jobComputeQuota.enabled needs jobComputeQuota.hard" }}
+{{- end }}
+{{- /*
+A ceiling on what all job pods of one namespace may claim together (#18),
+as a backstop to runner.capacity: the controller runs no more than capacity
+jobs at once, but anything else holding its token could create more. Pair it
+with jobLimitRange so a pod without limits gets defaults instead of being
+refused.
+*/}}
+{{- range $ns := include "drawbar.jobNamespaces" . | fromJsonArray }}
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ include "drawbar.fullname" $ }}-compute
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: drawbar
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+spec:
+  hard:
+    {{- toYaml $.Values.jobComputeQuota.hard | nindent 4 }}
+{{- end }}
 {{- end }}

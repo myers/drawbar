@@ -1,0 +1,45 @@
+{{- if .Values.jobNamespaces.create }}
+{{- /*
+The job namespaces (#18), apart from the controller's: jobs can then run
+under Pod Security admission, a LimitRange, a compute quota and a
+NetworkPolicy without touching the workloads next to the controller, and
+the controller's token no longer reaches that namespace's Secrets through a
+Job it creates.
+
+Two levels, because one job shape can't meet baseline: a moby/buildkit
+service needs Unconfined seccomp for rootlesskit. So jobs with one go to
+runner.buildkitJobNamespace (PSA privileged, warn/audit baseline, and the
+chart's buildkit-only ValidatingAdmissionPolicy, which is baseline minus that
+one seccomp exception), and every other job to runner.jobNamespace (PSA
+baseline enforced, restricted warn/audit).
+
+Pruning this chart deletes the namespaces and everything in them: jobs,
+workspace snapshots and all.
+*/}}
+{{- $release := .Release.Namespace }}
+{{- $jobNS := include "drawbar.jobNamespace" . }}
+{{- if and (eq .Values.runner.seccompProfile "Unconfined") (ne .Values.jobNamespaces.podSecurity.enforce "privileged") }}
+{{- fail "runner.seccompProfile Unconfined makes every job pod fail Pod Security baseline: set jobNamespaces.podSecurity.enforce to privileged too" }}
+{{- end }}
+{{- range $ns := include "drawbar.jobNamespaces" . | fromJsonArray }}
+{{- if eq $ns $release }}
+{{- fail (printf "jobNamespaces.create: job namespace %q is the release namespace; set runner.jobNamespace (and runner.buildkitJobNamespace) to namespaces of their own" $ns) }}
+{{- end }}
+{{- $pss := $.Values.jobNamespaces.podSecurity }}
+{{- if ne $ns $jobNS }}{{- $pss = $.Values.jobNamespaces.buildkitPodSecurity }}{{- end }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: drawbar
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+    {{- range $mode := list "enforce" "warn" "audit" }}
+    {{- with index $pss $mode }}
+    pod-security.kubernetes.io/{{ $mode }}: {{ . }}
+    pod-security.kubernetes.io/{{ $mode }}-version: latest
+    {{- end }}
+    {{- end }}
+{{- end }}
+{{- end }}

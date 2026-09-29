@@ -1129,3 +1129,63 @@ func gitRun(t *testing.T, dir, name string, args ...string) {
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s %v failed:\n%s", name, args, string(out))
 }
+
+// A BuildKit job runs in the BuildKit namespace, and every other job in the
+// job namespace, which can then enforce Pod Security baseline (#18).
+func TestMakeTaskHandler_BuildKitJobNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name, service, wantNS string
+	}{
+		{"buildkit", "moby/buildkit:rootless", "jobs-buildkit"},
+		{"postgres", "postgres:16", "jobs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newHandlerTestEnv(t)
+			env.spawnPod(tc.wantNS, 51)
+			task := &runnerv1.Task{
+				Id: 51,
+				WorkflowPayload: []byte(`name: Build
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    services:
+      svc:
+        image: ` + tc.service + `
+        ports:
+          - 1234
+    steps:
+      - run: echo hi
+`),
+				Context: defaultTaskContext(),
+				Secrets: map[string]string{},
+			}
+			handler := makeTaskHandler(TaskHandlerConfig{
+				K8sClient:         env.k8sClient,
+				ServerClient:      env.forgejoClient,
+				Labels:            labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+				Namespace:         "jobs",
+				BuildKitNamespace: "jobs-buildkit",
+				Timeout:           5 * time.Minute,
+				WatchConfig:       defaultWatchConfig(),
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			handler(ctx, task)
+			env.assertResult(runnerv1.Result_RESULT_SUCCESS)
+
+			for _, ns := range []string{"jobs", "jobs-buildkit"} {
+				jobs, err := env.k8sClient.BatchV1().Jobs(ns).List(context.Background(), metav1.ListOptions{})
+				require.NoError(t, err)
+				if ns == tc.wantNS {
+					assert.Len(t, jobs.Items, 1, "job in %s", ns)
+				} else {
+					assert.Empty(t, jobs.Items, "job in %s", ns)
+				}
+				secrets, err := env.k8sClient.CoreV1().Secrets(ns).List(context.Background(), metav1.ListOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, ns == tc.wantNS, len(secrets.Items) == 1, "manifest Secret in %s", ns)
+			}
+		})
+	}
+}

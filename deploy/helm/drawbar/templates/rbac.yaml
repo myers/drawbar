@@ -8,7 +8,8 @@ nothing else (drawbar#4). Before adding a verb, point at the call that needs it.
                           credentials Secret only (resourceNames)
     secrets create        SecretStore.Save on first registration; create cannot
                           be name-scoped, so rbac.createCredentialsSecret gates it
-  jobs Role (job namespace)
+  jobs Role (each job namespace: runner.jobNamespace and
+  runner.buildkitJobNamespace)
     jobs create           cmd/controller makeTaskHandler
     jobs list, delete     cmd/controller cleanupOrphanedJobs, job teardown
     pods get, list        pkg/k8s waitForPod, container status polling
@@ -26,6 +27,12 @@ nothing else (drawbar#4). Before adding a verb, point at the call that needs it.
                           jobSecret to mask its values in the job log
                           (drawbar#14); only the jobSecrets by name
                           (resourceNames), and only when there are any
+
+  legacy jobs Role (runner.legacyJobNamespaces, cleanup after a move, #18)
+    jobs list, delete     cmd/controller cleanupOrphanedJobs
+    pods get, list; log   a controller still draining a Job there
+    pvcs list, delete     cmd/controller cleanupOrphanedCachePVCs
+    volumesnapshots list, delete   pkg/snapshot GarbageCollect
 
 Deliberately absent: pods/exec (the state stream is read from pods/log since
 bug 026), any other verb on secrets in the job namespace (jobSecrets reach
@@ -62,13 +69,14 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "drawbar.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- range $ns := include "drawbar.jobNamespaces" . | fromJsonArray }}
 ---
-# Role for job execution in the job namespace
+# Role for job execution in each job namespace
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ include "drawbar.fullname" . }}-jobs
-  namespace: {{ include "drawbar.jobNamespace" . }}
+  name: {{ include "drawbar.fullname" $ }}-jobs
+  namespace: {{ $ns }}
 rules:
   - apiGroups: ["batch"]
     resources: ["jobs"]
@@ -82,7 +90,7 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create"]
-  {{- with .Values.runner.jobSecrets }}
+  {{- with $.Values.runner.jobSecrets }}
   - apiGroups: [""]
     resources: ["secrets"]
     resourceNames: [{{ range $i, $s := . }}{{ if $i }}, {{ end }}{{ $s.name | quote }}{{ end }}]
@@ -90,8 +98,8 @@ rules:
   {{- end }}
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
-    verbs: [{{ if .Values.snapshot.enabled }}"create", {{ end }}"list", "delete"]
-  {{- if .Values.snapshot.enabled }}
+    verbs: [{{ if $.Values.snapshot.enabled }}"create", {{ end }}"list", "delete"]
+  {{- if $.Values.snapshot.enabled }}
   - apiGroups: ["snapshot.storage.k8s.io"]
     resources: ["volumesnapshots"]
     verbs: ["create", "get", "list", "delete"]
@@ -100,14 +108,60 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ include "drawbar.fullname" . }}-jobs
-  namespace: {{ include "drawbar.jobNamespace" . }}
+  name: {{ include "drawbar.fullname" $ }}-jobs
+  namespace: {{ $ns }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ include "drawbar.fullname" . }}-jobs
+  name: {{ include "drawbar.fullname" $ }}-jobs
 subjects:
   - kind: ServiceAccount
-    name: {{ include "drawbar.serviceAccountName" . }}
-    namespace: {{ .Release.Namespace }}
+    name: {{ include "drawbar.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- range $ns := .Values.runner.legacyJobNamespaces }}
+---
+# A namespace jobs used to run in (#18): cleanup only, no create. The
+# controller sweeps orphaned Jobs and their cache PVCs there at startup and
+# lets old snapshots age out; a controller still draining a Job there
+# during the move keeps reading its pod and log. Same name as the jobs
+# Role, so a move updates it in place instead of deleting it mid-drain.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "drawbar.fullname" $ }}-jobs
+  namespace: {{ $ns }}
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["list", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["list", "delete"]
+  {{- if $.Values.snapshot.enabled }}
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots"]
+    verbs: ["list", "delete"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "drawbar.fullname" $ }}-jobs
+  namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "drawbar.fullname" $ }}-jobs
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "drawbar.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
 {{- end }}

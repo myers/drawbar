@@ -1,0 +1,35 @@
+{{- if .Values.jobLimitRange.enabled }}
+{{- /*
+Container defaults and caps in each job namespace (#18). drawbar sets limits
+on every container it builds, so the defaults only fill in for a pod that
+didn't come from BuildJob; max keeps any container, drawbar's or not, under
+the runner cap. Only possible now the job namespaces hold nothing but jobs
+(#5: a default would have been injected into Gitea).
+*/}}
+{{- range $ns := include "drawbar.jobNamespaces" . | fromJsonArray }}
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: {{ include "drawbar.fullname" $ }}-jobs
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: drawbar
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+spec:
+  limits:
+    - type: Container
+      {{- with $.Values.jobLimitRange.default }}
+      default:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $.Values.jobLimitRange.defaultRequest }}
+      defaultRequest:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $.Values.jobLimitRange.max }}
+      max:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+{{- end }}

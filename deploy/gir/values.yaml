@@ -1,4 +1,7 @@
-# drawbar on gir: the chart values Flux deploys to namespace gitea.
+# drawbar on gir: the chart values Flux deploys to namespace gitea. The
+# controller runs there (its credentials Secret and cache PVC live there);
+# job pods run in drawbar-jobs and drawbar-jobs-buildkit, which the chart
+# creates (#18).
 #
 # CI renders the chart with these values (deploy/gir/render.sh), bakes in the
 # image tag and digest it just pushed, and publishes the result as the OCI
@@ -50,6 +53,18 @@ runner:
   # network (drawbar#13), and the apt http_proxy caught it anyway, so artifact
   # uploads failed with a 403. Checkout never used it (GITHUB_SERVER_URL).
   aptProxyUrl: http://apt-cache.gitea.svc:3142
+  # Jobs run apart from Gitea (#18): drawbar-jobs enforces Pod Security
+  # baseline; jobs with a moby/buildkit service (zfs-workspace's blog
+  # push-image) go to drawbar-jobs-buildkit, where the chart's buildkit-only
+  # policy allows that one Unconfined sidecar and nothing else of what
+  # baseline forbids.
+  jobNamespace: drawbar-jobs
+  buildkitJobNamespace: drawbar-jobs-buildkit
+  # Jobs ran in gitea until #18. The controller only sweeps orphans there
+  # and lets the old snapshots (snap-27, snap-28) age out after 7 days;
+  # drop this once gitea has no drawbar Jobs, PVCs or VolumeSnapshots left.
+  legacyJobNamespaces:
+    - gitea
   # Caps each job's runner container. Uncapped, zarn's cold test step ran
   # 64-wide and hung gir in direct reclaim (2026-09-23 00:29 UTC panic,
   # ~/p/gir/2026-09-23-gir-panic-nixos.md). CPU matches woodpecker-jobs'
@@ -107,16 +122,76 @@ snapshot:
 log:
   level: debug
 
-# zfs-nvme claims in gitea are drawbar's alone (Gitea and apt-cache use
-# hostPath): drawbar-cache (5Gi) plus one cache-<task> per running job
-# (snapshot.size, 100Gi) at capacity 2, plus room for one leaked by a crash
-# (cache-24 from the 2026-09-23 panic is still there). A leak past that makes
-# jobs run without their snapshot cache instead of eating rpool.
+# Per job namespace: one cache-<task> per running job (snapshot.size,
+# 100Gi) at capacity 2, plus room for one leaked by a crash. A leak past that
+# makes jobs run without their snapshot cache instead of eating rpool.
+# (drawbar-cache stays in gitea, outside any quota, as it was before #5.)
 storageQuota:
   enabled: true
   storageClass: zfs-nvme
-  requestsStorage: 305Gi
-  persistentVolumeClaims: "4"
+  requestsStorage: 300Gi
+  persistentVolumeClaims: "3"
+
+jobNamespaces:
+  create: true
+  # The chart defaults, stated: baseline enforced (restricted warn/audit)
+  # for drawbar-jobs; privileged with baseline warn/audit for
+  # drawbar-jobs-buildkit.
+  podSecurity:
+    enforce: baseline
+    warn: restricted
+    audit: restricted
+  buildkitPodSecurity:
+    enforce: privileged
+    warn: baseline
+    audit: baseline
+
+# k3s enforces NetworkPolicy with its embedded kube-router controller (gir
+# does not pass --disable-network-policy). gt is reached at its public
+# address (drawbar#13), which the internet rule covers; fj.monoloco.net
+# resolves to the node in-cluster and is deliberately not reachable.
+networkPolicy:
+  enabled: true
+  extraEgress:
+    # runner.aptProxyUrl
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gitea
+          podSelector:
+            matchLabels:
+              app: apt-cache
+      ports:
+        - protocol: TCP
+          port: 3142
+
+# Per container: drawbar sets limits on everything it builds, so these only
+# catch a pod created some other way. max matches runner.jobResources.
+jobLimitRange:
+  enabled: true
+  default:
+    cpu: "2"
+    memory: 4Gi
+    ephemeral-storage: 10Gi
+  defaultRequest:
+    cpu: 100m
+    memory: 128Mi
+    ephemeral-storage: 64Mi
+  max:
+    cpu: "10"
+    memory: 32Gi
+    ephemeral-storage: 50Gi
+
+# Per job namespace: two jobs (capacity 2) of runner 10 CPU / 32Gi plus a
+# 4 CPU / 8Gi service and drawbar's helpers each come to ~29 CPU / ~81Gi.
+# The cap keeps job pods made outside the controller from taking the rest
+# of gir's 64 CPU / 123Gi (big CI builds are what hang gir).
+jobComputeQuota:
+  enabled: true
+  hard:
+    limits.cpu: "32"
+    limits.memory: 96Gi
+    pods: "4"
 
 serviceAccount:
   create: true

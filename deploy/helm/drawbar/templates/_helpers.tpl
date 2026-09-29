@@ -74,6 +74,31 @@ marks them revoked; mounted read-only into the cache container.
 {{- end }}
 
 {{- /*
+The namespace for jobs with a moby/buildkit service (#18):
+runner.buildkitJobNamespace, else the job namespace.
+*/ -}}
+{{- define "drawbar.buildkitJobNamespace" -}}
+{{- .Values.runner.buildkitJobNamespace | default (include "drawbar.jobNamespace" .) -}}
+{{- end -}}
+
+{{- /*
+Every namespace job pods run in, as a JSON list: the job namespace, then the
+BuildKit one when it differs. Per-namespace objects (the jobs Role, the job
+ServiceAccount, quotas, LimitRange, NetworkPolicy) range over it.
+*/ -}}
+{{- define "drawbar.jobNamespaces" -}}
+{{- $ns := list (include "drawbar.jobNamespace" .) -}}
+{{- $bk := include "drawbar.buildkitJobNamespace" . -}}
+{{- if not (has $bk $ns) }}{{- $ns = append $ns $bk -}}{{- end -}}
+{{- range .Values.runner.legacyJobNamespaces -}}
+{{- if has . $ns -}}
+{{- fail (printf "runner.legacyJobNamespaces: %q is a namespace jobs run in" .) -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $ns -}}
+{{- end -}}
+
+{{- /*
 Convert runner.shutdownTimeout (Go duration string) to integer seconds and
 add a 5-second buffer for the kubelet's SIGKILL after drain completes.
 Supports a single-unit suffix: "Ns", "Nm", or "Nh". Mixed forms ("1h30m")

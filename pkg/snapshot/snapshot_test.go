@@ -310,3 +310,28 @@ func TestGarbageCollect(t *testing.T) {
 	_, err = snapClient.SnapshotV1().VolumeSnapshots("test-ns").Get(ctx, "old-snap", metav1.GetOptions{})
 	assert.Error(t, err)
 }
+
+// Each job namespace has its own snapshot cache, and GC in one namespace
+// leaves the others alone (#18).
+func TestInNamespace(t *testing.T) {
+	ctx := context.Background()
+	m, _, _ := newTestManager()
+	old := m.InNamespace("old-jobs")
+	assert.Equal(t, "old-jobs", old.Namespace)
+	assert.Equal(t, "test-ns", m.Namespace, "InNamespace must not change the original")
+
+	takeSnapshot(t, old, "snap-old", "myorg/myrepo", "refs/heads/main", "k", 30*24*time.Hour)
+	takeSnapshot(t, m, "snap-new", "myorg/myrepo", "refs/heads/main", "k", 30*24*time.Hour)
+
+	snap, err := m.FindSnapshot(ctx, "myorg/myrepo", []string{"refs/heads/main"}, "k", nil)
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	assert.Equal(t, "snap-new", snap.Name, "a namespace only restores its own snapshots")
+
+	deleted, err := old.GarbageCollect(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, deleted)
+	list, err := m.SnapshotClient.SnapshotV1().VolumeSnapshots("test-ns").List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Len(t, list.Items, 1, "GC of old-jobs left test-ns alone")
+}

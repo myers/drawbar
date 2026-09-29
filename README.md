@@ -219,6 +219,8 @@ jobs:
 | `runner.fetchTimeout` | FetchTask RPC timeout | `30s` |
 | `runner.gitCloneUrl` | Override URL for the artifact API in job pods; `https` if `server.url` is | (uses `server.url`) |
 | `runner.jobNamespace` | Namespace for job pods | (release namespace) |
+| `runner.buildkitJobNamespace` | Namespace for jobs with a `moby/buildkit` service, which need Unconfined seccomp and so can't run under Pod Security baseline | (`runner.jobNamespace`) |
+| `runner.legacyJobNamespaces` | Namespaces jobs used to run in: cleanup-only Role; orphaned Jobs are swept and old snapshots age out there | `[]` |
 | `runner.jobSecrets` | K8s Secrets handed to job pods, each scoped to repos (and optionally refs and events); see Job Secrets | `[]` |
 | `runner.actionsAllowedHosts` | The only hosts `uses:` actions may be fetched from (e.g. `[github.com]`); empty allows any http(s) host. Other schemes are always refused | `[]` |
 | `runner.actionsRequireSha` | Refuse actions not pinned to a full commit SHA | `false` |
@@ -237,7 +239,11 @@ jobs:
 | `jobServiceAccount.create` | Create the job pods' ServiceAccount (`<fullname>-job`, no pull secrets). With `false` and no `name`, job pods run as the namespace default and inherit its `imagePullSecrets` | `true` |
 | `jobServiceAccount.name` | Job pods' ServiceAccount name | `""` |
 | `rbac.create` | Create RBAC roles | `true` |
-| `jobAdmissionPolicy.enabled` | Create a ValidatingAdmissionPolicy denying hostNetwork, hostPID, hostIPC, hostPorts and non-Default procMount to every pod in the job namespace (cluster-scoped) | `true` |
+| `jobAdmissionPolicy.enabled` | Create a ValidatingAdmissionPolicy denying hostNetwork, hostPID, hostIPC, hostPorts and non-Default procMount to every pod in the job namespaces, plus, with a separate `runner.buildkitJobNamespace`, one enforcing Pod Security baseline there except Unconfined seccomp on a `moby/buildkit` container (cluster-scoped) | `true` |
+| `jobNamespaces.create` | Create the job namespaces with Pod Security labels (`podSecurity`: baseline enforced, restricted warn/audit; `buildkitPodSecurity`: privileged, baseline warn/audit). They must differ from the release namespace | `false` |
+| `networkPolicy.enabled` | Default-deny NetworkPolicy per job namespace; egress to DNS, the artifact cache, `extraEgress`, and the internet outside `internet.except` | `false` |
+| `jobLimitRange.enabled` | LimitRange per job namespace (`default`, `defaultRequest`, `max`) | `false` |
+| `jobComputeQuota.enabled` | Compute ResourceQuota per job namespace (`hard`) | `false` |
 
 #### Job Secrets
 

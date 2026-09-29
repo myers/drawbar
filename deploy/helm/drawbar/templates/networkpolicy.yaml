@@ -1,0 +1,72 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- /*
+Default deny for job pods (#18): nothing may connect in (services are
+sidecars in the same pod, and logs come through the kubelet, not the pod
+network), and egress only to what a job needs:
+  - DNS;
+  - the artifact cache, in the controller's pod;
+  - networkPolicy.extraEgress (e.g. an apt-cacher-ng in another namespace);
+  - the internet (actions, crates, registries, and the forge through its
+    public address) but no private range: not the node, not the cluster's
+    pods and Services, not the LAN.
+
+Written against pod IPs, not Service IPs: NetworkPolicy implementations
+(kube-router on k3s) see a connection to a ClusterIP after it has been
+translated to the endpoint pod's address, so the cache and apt-cache rules
+select those pods.
+*/}}
+{{- range $ns := include "drawbar.jobNamespaces" . | fromJsonArray }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "drawbar.fullname" $ }}-jobs
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: drawbar
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $.Values.networkPolicy.dns.namespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $.Values.networkPolicy.dns.podLabels | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if $.Values.cache.enabled }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $.Release.Namespace }}
+          podSelector:
+            matchLabels:
+              app: drawbar
+      ports:
+        - protocol: TCP
+          port: {{ $.Values.cache.port }}
+    {{- end }}
+    {{- with $.Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- if $.Values.networkPolicy.internet.enabled }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            {{- with $.Values.networkPolicy.internet.except }}
+            except:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+    {{- end }}
+{{- end }}
+{{- end }}
