@@ -3,6 +3,7 @@ package actions
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/myers/drawbar/pkg/types"
@@ -212,21 +213,53 @@ func TestToStepSpecs_Unsupported(t *testing.T) {
 	assert.Contains(t, err.Error(), "unsupported action type")
 }
 
+// A composite's parts share one frame: the using step's env:, the inputs
+// (with: over defaults, keyed lower case) and the outputs:, all raw for the
+// entrypoint to evaluate in the composite's scope, as are each part's id
+// and if: (#21).
 func TestToStepSpecs_Composite(t *testing.T) {
-	m := testMeta(model.ActionRuns{
-		Using: model.ActionRunsUsingComposite,
-		Steps: []model.Step{
-			{Run: "echo hello", Name: "Greet"},
-			{Run: "echo bye", Name: "Farewell"},
-		},
-	})
-	stepEnv := map[string]string{"FOO": "bar"}
-	specs, err := m.ToStepSpecs(nil, stepEnv, nil)
+	action, err := ReadAction(strings.NewReader(`
+name: c
+inputs:
+  Who:
+    default: world
+  loud:
+    default: "no"
+outputs:
+  x:
+    value: ${{ steps.greet.outputs.x }}
+runs:
+  using: composite
+  steps:
+    - id: greet
+      name: Greet
+      run: echo hello ${{ inputs.who }}
+      env:
+        PART: ${{ inputs.who }}
+    - name: Farewell
+      if: inputs.loud == 'yes'
+      run: echo ${{ steps.greet.outputs.x }}
+`))
+	require.NoError(t, err)
+	m := &ActionMeta{Ref: &ActionRef{Org: "o", Repo: "c", Ref: "v1"}, Dir: "o-c-v1", Action: action}
+	stepEnv := map[string]string{"FOO": "${{ steps.prev.outputs.y }}"}
+	specs, err := m.ToStepSpecs(map[string]string{"LOUD": "${{ env.L }}"}, stepEnv, nil)
 	require.NoError(t, err)
 	require.Len(t, specs, 2)
 	assert.Equal(t, "Greet", specs[0].Name)
-	assert.Equal(t, "echo hello", specs[0].Script)
-	assert.Equal(t, "bar", specs[0].Env["FOO"])
+	assert.Equal(t, "echo hello ${{ inputs.who }}", specs[0].Script)
+	assert.Equal(t, map[string]string{"PART": "${{ inputs.who }}"}, specs[0].Env, "the step's env: is on the frame, not the part")
+	assert.Equal(t, "greet", specs[0].FrameStepID)
+	assert.Equal(t, "__1", specs[1].FrameStepID)
+	assert.Equal(t, "inputs.loud == 'yes'", specs[1].PartIf)
+
+	f := specs[0].Frame
+	require.NotNil(t, f)
+	assert.Same(t, f, specs[1].Frame)
+	assert.Nil(t, f.Parent)
+	assert.Equal(t, stepEnv, f.Env)
+	assert.Equal(t, map[string]string{"who": "world", "loud": "${{ env.L }}"}, f.Inputs)
+	assert.Equal(t, map[string]string{"x": "${{ steps.greet.outputs.x }}"}, f.Outputs)
 }
 
 // --- actionPath ---

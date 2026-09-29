@@ -13,7 +13,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/myers/drawbar/pkg/expressions"
 	"github.com/myers/drawbar/pkg/types"
 )
 
@@ -93,17 +92,28 @@ func runEntrypoint(manifestPath, workDir string) bool {
 	}
 	defer stateFile.Close()
 
-	// Set up expression evaluator for runtime if: conditions.
-	var eval *expressions.Evaluator
+	// Steps' if:, scripts, env: and with: are evaluated here, just before
+	// each step runs (#21).
+	exprs, err := newExprState(manifest.Context, manifest.Frames)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return false
+	}
+	// The job's env:, evaluated, replaces its raw values in the base env
+	// (unless drawbar set a variable of the same name).
 	if manifest.Context != nil {
-		eval = expressions.NewEvaluator(manifest.Context.BuildEvalEnv())
+		for k, raw := range manifest.Context.Env {
+			if v, ok := manifest.BaseEnv[k]; ok && v == raw {
+				manifest.BaseEnv[k] = exprs.jobEnv[k]
+			}
+		}
 	}
 
 	// Check if any step has a runtime condition — if so, we must continue
 	// past failures to let later steps evaluate their conditions.
 	hasRuntimeConditions := false
 	for _, step := range manifest.Steps {
-		if step.If != "" {
+		if step.If != "" || step.PartIf != "" || step.Frame != "" && manifest.Frames[step.Frame].If != "" {
 			hasRuntimeConditions = true
 			break
 		}
@@ -147,9 +157,13 @@ func runEntrypoint(manifestPath, workDir string) bool {
 			continue
 		}
 
+		// The env context of the job's scope: its env: and what earlier
+		// steps wrote to GITHUB_ENV.
+		jobEnv := mergeMaps(exprs.jobEnv, accumulatedEnv)
+
 		// Evaluate runtime if: condition.
-		if step.If != "" && eval != nil {
-			shouldRun, err := eval.EvalCondition(step.If)
+		if step.If != "" {
+			shouldRun, err := exprs.condition(step.If, jobEnv)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "warning: failed to evaluate if condition for step %d (%s): %v\n", i, step.Name, err)
 				shouldRun = false
@@ -163,13 +177,23 @@ func runEntrypoint(manifestPath, workDir string) bool {
 
 		// If a previous step failed and this step has no condition,
 		// the default implicit condition is success() — skip it.
-		if hadFailure && step.If == "" {
+		if hadFailure && step.If == "" && step.PartIf == "" {
 			writeState(stateFile, stepEvent("skip", i, step, 0))
 			continue
 		}
 
 		// Write step start event.
 		writeState(stateFile, stepEvent("start", i, step, 0))
+
+		// Evaluate the step's expressions. One that doesn't evaluate fails
+		// the step; a composite part whose own if: is false does nothing.
+		in, exprErr := exprs.prepare(step, jobEnv)
+		if exprErr == nil && in.partSkip {
+			fmt.Fprintf(os.Stderr, "Step %d (%s) skipped (condition: %s)\n", i, step.Name, in.skipIf)
+			stepResults[step.ID] = StepResult{Outputs: map[string]string{}}
+			writeState(stateFile, stepEvent("end", i, step, 0))
+			continue
+		}
 
 		// Set up per-step files.
 		outputFile := filepath.Join(workDir, fmt.Sprintf("output-%d", i))
@@ -187,7 +211,7 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		}
 
 		// Build environment: base + accumulated + step-specific.
-		env := buildStepEnv(manifest.BaseEnv, accumulatedEnv, step.Env, accumulatedPaths)
+		env := buildStepEnv(manifest.BaseEnv, accumulatedEnv, in.env, accumulatedPaths)
 		env["GITHUB_OUTPUT"] = outputFile
 		env["FORGEJO_OUTPUT"] = outputFile
 		env["GITHUB_ENV"] = envFile
@@ -215,10 +239,16 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		}
 
 		var exitCode int
-		if step.LocalAction != "" {
-			exitCode = runLocalActionStep(stepCtx, step, env, manifest.Context, localPosts[step.Group])
-		} else {
-			exitCode = executeStep(stepCtx, step, env)
+		run := step
+		run.Command, run.With = in.command, in.with
+		switch {
+		case exprErr != nil:
+			fmt.Fprintf(os.Stderr, "error: step %d (%s): evaluating expressions: %v\n", i, step.Name, exprErr)
+			exitCode = 1
+		case step.LocalAction != "":
+			exitCode = runLocalActionStep(stepCtx, run, env, manifest.Context, localPosts[step.Group])
+		default:
+			exitCode = executeStep(stepCtx, run, env)
 		}
 
 		if cancelTimeout != nil {
@@ -254,17 +284,17 @@ func runEntrypoint(manifestPath, workDir string) bool {
 			Outputs:  outputs,
 		}
 
-		// Update expression evaluator with step result.
-		if eval != nil {
-			outcome := "success"
-			if exitCode != 0 {
-				outcome = "failure"
-				// continue-on-error masks the failure: job status stays "success".
-				if !step.ContinueOnError {
-					eval.SetJobStatus("failure")
-				}
+		// Record the result for later steps' steps.* and failure().
+		if err := exprs.record(step, exitCode, outputs, mergeMaps(exprs.jobEnv, accumulatedEnv)); err != nil {
+			fmt.Fprintf(os.Stderr, "error: step %d (%s): %v\n", i, step.Name, err)
+			if exitCode == 0 {
+				exitCode = 1
+				stepResults[step.ID] = StepResult{ExitCode: exitCode, Outputs: outputs}
 			}
-			eval.SetStepResult(step.ID, outcome, step.ContinueOnError, outputs)
+		}
+		// continue-on-error masks the failure: job status stays "success".
+		if exitCode != 0 && !step.ContinueOnError {
+			exprs.setJobStatus("failure")
 		}
 
 		// Write step end event.

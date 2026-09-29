@@ -554,23 +554,37 @@ func (m *ActionMeta) dockerStepSpecs() ([]types.StepSpec, error) {
 	return nil, fmt.Errorf("action %s runs in a container (runs.using: docker, image %q); drawbar does not support Docker container actions", m.Ref.String(), m.Action.Runs.Image)
 }
 
+// compositeStepSpecs expands a composite action into one spec per part (and
+// per stage of a nested node action). Every spec carries the composite's
+// frame: its inputs, the using step's env:, and its outputs:, which the
+// entrypoint evaluates in the composite's own scope, as are the parts' ids
+// and if:s (#21). A nested composite's frame gets this one as its parent.
 func (m *ActionMeta) compositeStepSpecs(stepWith map[string]string, stepEnv map[string]string, ectx *ExpandCtx) ([]types.StepSpec, error) {
+	frame := &types.CompositeFrame{
+		Inputs: compositeInputs(m.Action, stepWith),
+		Env:    stepEnv,
+	}
+	if len(m.Action.Outputs) > 0 {
+		frame.Outputs = make(map[string]string, len(m.Action.Outputs))
+		for name, out := range m.Action.Outputs {
+			frame.Outputs[name] = out.Value
+		}
+	}
+
 	var specs []types.StepSpec
-	for _, step := range m.Action.Runs.Steps {
+	for i, step := range m.Action.Runs.Steps {
+		partID := step.ID
+		if partID == "" {
+			partID = fmt.Sprintf("__%d", i)
+		}
+		var part []types.StepSpec
 		if step.Run != "" {
-			env := make(map[string]string)
-			for k, v := range stepEnv {
-				env[k] = v
-			}
-			for k, v := range step.GetEnv() {
-				env[k] = v
-			}
-			specs = append(specs, types.StepSpec{
+			part = []types.StepSpec{{
 				Name:   step.Name,
 				Shell:  step.Shell,
 				Script: step.Run,
-				Env:    env,
-			})
+				Env:    copyEnv(step.GetEnv()),
+			}}
 		} else if step.Uses != "" {
 			if err := RefuseContainerStep(step.Uses); err != nil {
 				return nil, fmt.Errorf("in %s: %w", m.Ref.String(), err)
@@ -581,58 +595,97 @@ func (m *ActionMeta) compositeStepSpecs(stepWith map[string]string, stepEnv map[
 				if err != nil {
 					return nil, fmt.Errorf("in %s: %w", m.Ref.String(), err)
 				}
-				env := make(map[string]string)
-				for k, v := range stepEnv {
-					env[k] = v
-				}
-				for k, v := range step.GetEnv() {
-					env[k] = v
-				}
 				name := step.Name
 				if name == "" {
 					name = step.Uses
 				}
-				specs = append(specs, types.StepSpec{
+				part = []types.StepSpec{{
 					Name:        name,
 					LocalAction: dir,
 					With:        step.With,
-					Env:         env,
-				})
-				continue
-			}
-			if ectx == nil || ectx.Cache == nil {
-				slog.Warn("nested action in composite skipped (no expansion context)",
-					"parent", m.Ref.String(), "nested", step.Uses)
-				continue
-			}
+					Env:         copyEnv(step.GetEnv()),
+				}}
+			} else {
+				if ectx == nil || ectx.Cache == nil {
+					slog.Warn("nested action in composite skipped (no expansion context)",
+						"parent", m.Ref.String(), "nested", step.Uses)
+					continue
+				}
 
-			ref, err := ParseActionRef(step.Uses)
-			if err != nil {
-				return nil, fmt.Errorf("in %s: %w", m.Ref.String(), err)
-			}
+				ref, err := ParseActionRef(step.Uses)
+				if err != nil {
+					return nil, fmt.Errorf("in %s: %w", m.Ref.String(), err)
+				}
 
-			refKey := ref.String()
-			if ectx.visited[refKey] {
-				return nil, fmt.Errorf("circular composite action: %s → %s", m.Ref.String(), refKey)
-			}
-			ectx.visited[refKey] = true
+				refKey := ref.String()
+				if ectx.visited[refKey] {
+					return nil, fmt.Errorf("circular composite action: %s → %s", m.Ref.String(), refKey)
+				}
+				ectx.visited[refKey] = true
 
-			nested, err := ectx.Cache.LoadAction(ref, ectx.ActionsURL, ectx.Token)
-			if err != nil {
-				return nil, fmt.Errorf("loading nested action %s in %s: %w", refKey, m.Ref.String(), err)
-			}
+				nested, err := ectx.Cache.LoadAction(ref, ectx.ActionsURL, ectx.Token)
+				if err != nil {
+					return nil, fmt.Errorf("loading nested action %s in %s: %w", refKey, m.Ref.String(), err)
+				}
 
-			nestedSpecs, err := nested.ToStepSpecs(step.With, step.GetEnv(), ectx)
-			delete(ectx.visited, refKey)
-			if err != nil {
-				return nil, fmt.Errorf("expanding nested action %s: %w", refKey, err)
+				part, err = nested.ToStepSpecs(step.With, step.GetEnv(), ectx)
+				delete(ectx.visited, refKey)
+				if err != nil {
+					return nil, fmt.Errorf("expanding nested action %s: %w", refKey, err)
+				}
+				ectx.Nested = append(ectx.Nested, nested)
 			}
-
-			ectx.Nested = append(ectx.Nested, nested)
-			specs = append(specs, nestedSpecs...)
 		}
+		for j := range part {
+			sp := &part[j]
+			if sp.Frame == nil {
+				// A part of this composite (or a stage of a nested node
+				// action): evaluated in this composite's scope.
+				sp.Frame = frame
+				sp.FrameStepID = partID
+				if sp.Stage == types.StageMain {
+					sp.PartIf = step.If.Value
+				}
+				continue
+			}
+			// A part of a nested composite: hang its outermost frame
+			// under this one, as this composite's step partID.
+			root := sp.Frame
+			for root.Parent != nil && root.Parent != frame {
+				root = root.Parent
+			}
+			if root.Parent == nil {
+				root.Parent = frame
+				root.StepID = partID
+				root.If = step.If.Value
+			}
+		}
+		specs = append(specs, part...)
 	}
 	return specs, nil
+}
+
+// compositeInputs merges a composite's input defaults with the using step's
+// with:, keyed lower case as input names are case-insensitive.
+func compositeInputs(action *model.Action, with map[string]string) map[string]string {
+	inputs := make(map[string]string)
+	for name, in := range action.Inputs {
+		if in.Default != "" {
+			inputs[strings.ToLower(name)] = in.Default
+		}
+	}
+	for k, v := range with {
+		inputs[strings.ToLower(k)] = v
+	}
+	return inputs
+}
+
+func copyEnv(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 func (m *ActionMeta) actionPath() string {

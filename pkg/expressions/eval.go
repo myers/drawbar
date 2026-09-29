@@ -17,9 +17,16 @@ type Evaluator struct {
 
 // NewEvaluator creates an evaluator from an EvaluationEnvironment.
 func NewEvaluator(env *exprparser.EvaluationEnvironment) *Evaluator {
+	return NewEvaluatorIn(env, "")
+}
+
+// NewEvaluatorIn creates an evaluator whose hashFiles() hashes files under
+// workingDir, which must exist for hashFiles to evaluate.
+func NewEvaluatorIn(env *exprparser.EvaluationEnvironment, workingDir string) *Evaluator {
 	return &Evaluator{
 		interp: exprparser.NewInterpeter(env, exprparser.Config{
-			Context: "step", // Required for success()/failure()/cancelled() functions.
+			Context:    "step", // Required for success()/failure()/cancelled() functions.
+			WorkingDir: workingDir,
 		}),
 		env: env,
 	}
@@ -28,24 +35,53 @@ func NewEvaluator(env *exprparser.EvaluationEnvironment) *Evaluator {
 // Interpolate replaces all ${{ }} expressions in a string with their evaluated values.
 // For pure expressions like "${{ github.sha }}", returns the evaluated value.
 // For mixed strings like "sha=${{ github.sha }}", evaluates each expression inline.
+// On an evaluation error it logs a warning and returns the input unchanged;
+// InterpolateStrict returns the error instead.
 func (e *Evaluator) Interpolate(input string) string {
+	out, err := e.InterpolateStrict(input)
+	if err != nil {
+		slog.Warn("expression evaluation failed", "input", input, "error", err)
+		return input // Return original on error.
+	}
+	return out
+}
+
+// InterpolateStrict is Interpolate that returns an evaluation error rather
+// than the input, so the caller can fail the step that holds it.
+func (e *Evaluator) InterpolateStrict(input string) (string, error) {
 	if !strings.Contains(input, "${{") || !strings.Contains(input, "}}") {
-		return input
+		return input, nil
 	}
 
 	// Use RewriteSubExpression to handle mixed text + expressions.
 	expr := rewriteSubExpression(input, true)
 	evaluated, err := e.interp.Evaluate(expr, exprparser.DefaultStatusCheckNone)
 	if err != nil {
-		slog.Warn("expression evaluation failed", "input", input, "error", err)
-		return input // Return original on error.
+		return "", err
 	}
 
 	result, ok := evaluated.(string)
 	if !ok {
-		return fmt.Sprintf("%v", evaluated)
+		return fmt.Sprintf("%v", evaluated), nil
 	}
-	return result
+	return result, nil
+}
+
+// InterpolateMapStrict interpolates every value of m, failing on the first
+// value that doesn't evaluate; the error names its key.
+func (e *Evaluator) InterpolateMapStrict(m map[string]string) (map[string]string, error) {
+	if len(m) == 0 {
+		return m, nil
+	}
+	result := make(map[string]string, len(m))
+	for k, v := range m {
+		out, err := e.InterpolateStrict(v)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", k, err)
+		}
+		result[k] = out
+	}
+	return result, nil
 }
 
 // EvalCondition evaluates a step if: condition.

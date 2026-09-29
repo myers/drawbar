@@ -439,9 +439,13 @@ func jobLabels(cfg JobConfig) map[string]string {
 }
 
 func buildManifest(cfg JobConfig) types.Manifest {
+	frames := manifestFrames{ids: map[*types.CompositeFrame]string{}}
 	steps := make([]types.ManifestStep, 0, len(cfg.Steps))
 	for _, s := range cfg.Steps {
 		steps = append(steps, types.ManifestStep{
+			Frame:           frames.id(s.Frame),
+			FrameStepID:     s.FrameStepID,
+			PartIf:          s.PartIf,
 			ID:              s.ID,
 			Name:            s.Name,
 			Command:         s.Script,
@@ -470,7 +474,37 @@ func buildManifest(cfg JobConfig) types.Manifest {
 		Context:    cfg.EvalContext,
 		Actions:    cfg.Actions,
 		CachePaths: cachePaths,
+		Frames:     frames.out,
 	}
+}
+
+// manifestFrames names each composite frame the steps use, parents included.
+type manifestFrames struct {
+	ids map[*types.CompositeFrame]string
+	out map[string]types.ManifestFrame
+}
+
+func (m *manifestFrames) id(f *types.CompositeFrame) string {
+	if f == nil {
+		return ""
+	}
+	if id, ok := m.ids[f]; ok {
+		return id
+	}
+	id := fmt.Sprintf("f%d", len(m.ids))
+	m.ids[f] = id
+	if m.out == nil {
+		m.out = map[string]types.ManifestFrame{}
+	}
+	m.out[id] = types.ManifestFrame{
+		Parent:  m.id(f.Parent),
+		StepID:  f.StepID,
+		If:      f.If,
+		Inputs:  f.Inputs,
+		Env:     f.Env,
+		Outputs: f.Outputs,
+	}
+	return id
 }
 
 // generateWaitScript creates a shell script that waits for service ports.

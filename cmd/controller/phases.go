@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/myers/drawbar/pkg/actions"
-	"github.com/myers/drawbar/pkg/expressions"
 	"github.com/myers/drawbar/pkg/types"
 	"github.com/nektos/act/pkg/model"
 )
@@ -26,7 +25,7 @@ type actionLoader func(ref *actions.ActionRef) (*actions.ActionMeta, error)
 // for a step that expands to nothing, because a workflowStep's position is
 // the forge's step index. It also returns every action to fetch, nested ones
 // included.
-func expandWorkflowSteps(steps []*model.Step, eval *expressions.Evaluator, load actionLoader, ectx *actions.ExpandCtx) ([]workflowStep, []*actions.ActionMeta, error) {
+func expandWorkflowSteps(steps []*model.Step, load actionLoader, ectx *actions.ExpandCtx) ([]workflowStep, []*actions.ActionMeta, error) {
 	var toFetch []*actions.ActionMeta
 	out := make([]workflowStep, len(steps))
 	for workflowIdx, step := range steps {
@@ -44,8 +43,11 @@ func expandWorkflowSteps(steps []*model.Step, eval *expressions.Evaluator, load 
 		timeout := parseTimeoutMinutes(step.TimeoutMinutes)
 		continueOnError := strings.EqualFold(step.RawContinueOnError, "true")
 
+		// Script, env: and with: go to the pod with their ${{ }}
+		// expressions raw: the entrypoint evaluates them just before the
+		// step runs, when steps.*, env.* (GITHUB_ENV) and job.* are known.
+		// The controller evaluating them saw none of those (#21).
 		if step.Run != "" {
-			// run: step — interpolate expressions in script and env.
 			name := step.Name
 			if name == "" {
 				name = fmt.Sprintf("Run %s", truncate(step.Run, 40))
@@ -53,8 +55,8 @@ func expandWorkflowSteps(steps []*model.Step, eval *expressions.Evaluator, load 
 			out[workflowIdx].Specs = []types.StepSpec{{
 				Name:            name,
 				Shell:           step.Shell,
-				Script:          eval.Interpolate(step.Run),
-				Env:             eval.InterpolateMap(step.GetEnv()),
+				Script:          step.Run,
+				Env:             step.GetEnv(),
 				ContinueOnError: continueOnError,
 				TimeoutMinutes:  timeout,
 			}}
@@ -81,7 +83,7 @@ func expandWorkflowSteps(steps []*model.Step, eval *expressions.Evaluator, load 
 			if name == "" {
 				name = step.Uses
 			}
-			with, env := eval.InterpolateMap(step.With), eval.InterpolateMap(step.GetEnv())
+			with, env := step.With, step.GetEnv()
 			out[workflowIdx].Specs = []types.StepSpec{{
 				Name:            name,
 				LocalAction:     dir,
@@ -113,31 +115,37 @@ func expandWorkflowSteps(steps []*model.Step, eval *expressions.Evaluator, load 
 			return nil, nil, fmt.Errorf("loading action %s: %w", ref.String(), err)
 		}
 
-		// Interpolate with: and env: values — action input defaults
-		// (e.g., actions/checkout's token: ${{ github.token }}) contain
-		// expressions that must be resolved before execution.
-		actionSpecs, err := meta.ToStepSpecs(eval.InterpolateMap(step.With), eval.InterpolateMap(step.GetEnv()), ectx)
+		// with:, env: and the action's input defaults (e.g.
+		// actions/checkout's token: ${{ github.token }}) stay raw too.
+		actionSpecs, err := meta.ToStepSpecs(step.With, step.GetEnv(), ectx)
 		if err != nil {
 			return nil, nil, fmt.Errorf("building action %s: %w", ref.String(), err)
 		}
 		for _, as := range actionSpecs {
+			// The outermost composite frame is used by this workflow step.
+			if f := as.Frame; f != nil {
+				for f.Parent != nil {
+					f = f.Parent
+				}
+				f.StepID = stepID
+			}
 			out[workflowIdx].Specs = append(out[workflowIdx].Specs, types.StepSpec{
 				Name:   as.Name,
 				Stage:  as.Stage,
 				Shell:  as.Shell,
 				Script: as.Script,
 				Args:   as.Args,
-				// A local action nested in a composite; its with: can
-				// hold expressions like a top-level step's.
-				LocalAction: as.LocalAction,
-				With:        eval.InterpolateMap(as.With),
-				// Action input defaults (from action.yml) may contain
-				// expressions like ${{ github.token }}.
-				Env:             eval.InterpolateMap(as.Env),
+				// A local action nested in a composite.
+				LocalAction:     as.LocalAction,
+				With:            as.With,
+				Env:             as.Env,
 				ActionDir:       meta.Dir,
 				If:              as.If,
 				ContinueOnError: continueOnError,
 				TimeoutMinutes:  timeout,
+				Frame:           as.Frame,
+				FrameStepID:     as.FrameStepID,
+				PartIf:          as.PartIf,
 			})
 		}
 		toFetch = append(toFetch, meta)

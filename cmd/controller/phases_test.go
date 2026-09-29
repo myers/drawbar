@@ -2,14 +2,13 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
 	"github.com/myers/drawbar/pkg/actions"
-	"github.com/myers/drawbar/pkg/expressions"
 	"github.com/myers/drawbar/pkg/types"
 	"github.com/myers/drawbar/pkg/workflow"
-	"github.com/nektos/act/pkg/exprparser"
 	"github.com/nektos/act/pkg/jobparser"
 	"github.com/nektos/act/pkg/model"
 	"github.com/stretchr/testify/assert"
@@ -159,7 +158,6 @@ jobs:
 	require.NoError(t, err)
 	require.Len(t, singles, 3, "build x2 (matrix) + other")
 
-	eval := expressions.NewEvaluator(&exprparser.EvaluationEnvironment{Github: &model.GithubContext{}})
 	for _, sw := range singles {
 		payload, err := sw.Marshal()
 		require.NoError(t, err)
@@ -176,7 +174,7 @@ jobs:
 				assert.Equal(t, giteaJob.Steps[i].String(), parsed.Steps[i].String(), "step %d", i)
 			}
 
-			ws, _, err := expandWorkflowSteps(parsed.Steps, eval, fakeActions, nil)
+			ws, _, err := expandWorkflowSteps(parsed.Steps, fakeActions, nil)
 			require.NoError(t, err)
 			ordered := orderStepPhases(ws)
 
@@ -219,10 +217,9 @@ func TestExpandWorkflowSteps_RefusesContainerSteps(t *testing.T) {
 		}
 		return fakeActions(ref)
 	}
-	eval := expressions.NewEvaluator(&exprparser.EvaluationEnvironment{Github: &model.GithubContext{}})
 	for _, uses := range []string{"docker://alpine:3", "test/container@v1"} {
 		steps := []*model.Step{{Run: "echo before"}, {Uses: uses}}
-		_, _, err := expandWorkflowSteps(steps, eval, load, nil)
+		_, _, err := expandWorkflowSteps(steps, load, nil)
 		require.Error(t, err, uses)
 		assert.Contains(t, err.Error(), "does not support Docker container actions", uses)
 	}
@@ -232,18 +229,17 @@ func TestExpandWorkflowSteps_RefusesContainerSteps(t *testing.T) {
 // becomes a main spec and a post spec the entrypoint resolves from the
 // workspace (#20). An unparseable reference fails the job.
 func TestExpandWorkflowSteps_LocalAction(t *testing.T) {
-	eval := expressions.NewEvaluator(&exprparser.EvaluationEnvironment{Github: &model.GithubContext{Sha: "abc"}})
 	steps := []*model.Step{
 		{Uses: "actions/checkout@v4"},
 		{Uses: "./.github/actions/hello", With: map[string]string{"who": "${{ github.sha }}"}},
 	}
-	ws, toFetch, err := expandWorkflowSteps(steps, eval, fakeCheckout, nil)
+	ws, toFetch, err := expandWorkflowSteps(steps, fakeCheckout, nil)
 	require.NoError(t, err)
 	require.Len(t, toFetch, 1, "only the remote action is fetched")
 	require.Len(t, ws[1].Specs, 2)
 	main, post := ws[1].Specs[0], ws[1].Specs[1]
 	assert.Equal(t, ".github/actions/hello", main.LocalAction)
-	assert.Equal(t, "abc", main.With["who"])
+	assert.Equal(t, "${{ github.sha }}", main.With["who"], "with: stays raw for the entrypoint (#21)")
 	assert.Equal(t, types.StageMain, main.Stage)
 	assert.Equal(t, types.StagePost, post.Stage)
 	assert.Equal(t, ".github/actions/hello", post.LocalAction)
@@ -252,7 +248,7 @@ func TestExpandWorkflowSteps_LocalAction(t *testing.T) {
 	assert.Equal(t, ".github/actions/hello", ordered[len(ordered)-2].LocalAction, "local post runs before checkout's post")
 
 	for _, uses := range []string{"./../outside", "not-a-ref"} {
-		_, _, err := expandWorkflowSteps([]*model.Step{{Uses: uses}}, eval, fakeCheckout, nil)
+		_, _, err := expandWorkflowSteps([]*model.Step{{Uses: uses}}, fakeCheckout, nil)
 		assert.Error(t, err, uses)
 	}
 }
@@ -261,4 +257,39 @@ func fakeCheckout(ref *actions.ActionRef) (*actions.ActionMeta, error) {
 	return &actions.ActionMeta{Ref: ref, Dir: ref.ActionDir(), Action: &model.Action{Runs: model.ActionRuns{
 		Using: model.ActionRunsUsingNode20, Main: "main.js", Post: "post.js",
 	}}}, nil
+}
+
+// Scripts, env: and with: reach the manifest with their expressions raw,
+// for the entrypoint to evaluate as each step runs: evaluated here, a
+// steps.* or GITHUB_ENV value is always empty (#21). A composite's frame is
+// used by its workflow step's ID.
+func TestExpandWorkflowSteps_ExpressionsStayRaw(t *testing.T) {
+	wf, err := model.ReadWorkflow(strings.NewReader(`
+on: push
+jobs:
+  j:
+    runs-on: x
+    steps:
+      - id: a
+        run: echo "x=1" >> "$GITHUB_OUTPUT"
+      - run: echo ${{ steps.a.outputs.x }} ${{ github.sha }}
+        env:
+          V: ${{ steps.a.outputs.x }}
+      - id: comp
+        uses: test/composite@v1
+        with:
+          who: ${{ env.FOO }}
+`))
+	require.NoError(t, err)
+	ws, _, err := expandWorkflowSteps(wf.GetJob("j").Steps, fakeActions, nil)
+	require.NoError(t, err)
+	run := ws[1].Specs[0]
+	assert.Equal(t, "echo ${{ steps.a.outputs.x }} ${{ github.sha }}", run.Script)
+	assert.Equal(t, map[string]string{"V": "${{ steps.a.outputs.x }}"}, run.Env)
+
+	require.Len(t, ws[2].Specs, 2)
+	f := ws[2].Specs[0].Frame
+	require.NotNil(t, f)
+	assert.Equal(t, "comp", f.StepID)
+	assert.Equal(t, "${{ env.FOO }}", f.Inputs["who"])
 }

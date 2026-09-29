@@ -37,6 +37,48 @@ type StepSpec struct {
 	ContinueOnError bool
 	If              string  // raw if: expression for runtime evaluation
 	TimeoutMinutes  float64 // 0 means no per-step timeout
+	// Frame is the remote composite action this spec is a part of, nil for
+	// a spec in the job's own scope. FrameStepID is the part's step ID
+	// within that composite, and PartIf its own if:, both evaluated against
+	// the composite's inputs and steps (#21).
+	Frame       *CompositeFrame
+	FrameStepID string
+	PartIf      string
+}
+
+// CompositeFrame is one use of a remote composite action: the scope its
+// parts' expressions are evaluated in. Script, Env and With of every spec
+// carry raw ${{ }} expressions, evaluated by the entrypoint just before the
+// spec runs, since only then are steps.*, env.* and job.* known (#21).
+type CompositeFrame struct {
+	// Parent is the composite whose part uses this one; nil when a workflow
+	// step uses it.
+	Parent *CompositeFrame
+	// StepID is the ID of the step using the composite, in the parent's
+	// scope: the workflow step's ID when Parent is nil.
+	StepID string
+	// If is the using step's if: when Parent is set, evaluated in the
+	// parent's scope as the composite starts; false skips all its parts.
+	// (A workflow step's if: gates its specs through their Group.)
+	If string
+	// Inputs are the composite's inputs (with: over the input defaults),
+	// keyed lower case and evaluated in the parent's scope. Env is the using
+	// step's env:, evaluated in the parent's scope and seen by every part.
+	Inputs map[string]string
+	Env    map[string]string
+	// Outputs are the composite's outputs: expressions, evaluated in its
+	// own scope; they become steps.<StepID>.outputs in the parent's.
+	Outputs map[string]string
+}
+
+// ManifestFrame is a CompositeFrame in the manifest, its parent named by ID.
+type ManifestFrame struct {
+	Parent  string            `json:"parent,omitempty"`
+	StepID  string            `json:"stepId"`
+	If      string            `json:"if,omitempty"`
+	Inputs  map[string]string `json:"inputs,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	Outputs map[string]string `json:"outputs,omitempty"`
 }
 
 // Manifest is the JSON structure the entrypoint binary reads.
@@ -50,6 +92,9 @@ type Manifest struct {
 	// path is the symlink target inside /workspace. Empty when caching is
 	// off. See pkg/k8s/builder.go and cmd/entrypoint/cache_mirror.go.
 	CachePaths []string `json:"cachePaths,omitempty"`
+	// Frames are the remote composite actions the steps are parts of, by
+	// the IDs in ManifestStep.Frame.
+	Frames map[string]ManifestFrame `json:"frames,omitempty"`
 }
 
 // ActionFetch tells the setup subcommand to fetch an action tarball from the
@@ -84,7 +129,7 @@ func (c *EvalContext) BuildEvalEnv() *exprparser.EvaluationEnvironment {
 		Needs:   needs,
 		Steps:   make(map[string]*model.StepResult),
 		Job:     &model.JobContext{Status: "success"},
-		Runner:  map[string]any{"os": "linux", "arch": "x64", "name": "drawbar"},
+		Runner:  map[string]any{"os": "linux", "arch": "x64", "name": "drawbar", "temp": "/tmp"},
 	}
 }
 
@@ -119,6 +164,13 @@ type ManifestStep struct {
 	// step runs. With holds the step's inputs. Command and Args are unused.
 	LocalAction string            `json:"localAction,omitempty"`
 	With        map[string]string `json:"with,omitempty"`
+	// Frame names the remote composite action (Manifest.Frames) this step
+	// is a part of; FrameStepID and PartIf are the part's id: and if:
+	// within it. Command, Env and With hold raw ${{ }} expressions, which
+	// the entrypoint evaluates just before the step runs (#21).
+	Frame       string `json:"frame,omitempty"`
+	FrameStepID string `json:"frameStepId,omitempty"`
+	PartIf      string `json:"partIf,omitempty"`
 }
 
 // StateEvent is written to state.jsonl for the controller to track step lifecycle.

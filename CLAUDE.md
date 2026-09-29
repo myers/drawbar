@@ -21,7 +21,8 @@ Three top-level pieces:
 - **Entrypoint** (`cmd/entrypoint/`) — the in-pod runner. The controller
   injects this binary into each job pod via the `setup-shim` init container.
   It reads `/shim/manifest.json`, executes each step inside the runner
-  container, evaluates runtime `if:` expressions, accumulates `$GITHUB_ENV` /
+  container, evaluates each step's `${{ }}` expressions (`if:`, `run:`, `env:`,
+  `with:`) just before it runs, accumulates `$GITHUB_ENV` /
   `$GITHUB_PATH` / `$GITHUB_OUTPUT` between steps, and writes a
   `/shim/state.jsonl` lifecycle stream the controller parses out-of-band
   (so steps can't fake their state via stdout).
@@ -62,7 +63,10 @@ on success: snapshot workspace (optional)  ->  TTL cleanup
 - `pkg/cache/` — GitHub Actions artifact-cache HTTP server (SQLite + FS).
 - `pkg/config/` — YAML config + env overrides + validation.
 - `pkg/expressions/` — wraps `nektos/act/pkg/exprparser` for `${{ ... }}`.
-  Used both controller-side (build-time) and shim-side (runtime `if:`).
+  Steps' expressions are evaluated shim-side (`cmd/entrypoint/expr.go`), where
+  `steps.*`, `job.*` and `env.*` from `$GITHUB_ENV` are known; the manifest
+  carries them raw, with remote composite actions' scopes as frames (#21).
+  The controller evaluates only what it reads itself (snapshot cache keys).
 - `pkg/k8s/` — `client.go` (in/out-of-cluster client), `builder.go` (the
   canonical `BuildJob` that turns a parsed workflow into a `batchv1.Job`),
   `watcher.go` (pod watch + log stream).

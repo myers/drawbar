@@ -247,7 +247,9 @@ runs:
   steps:
     - run: echo middle
       name: Middle
-    - uses: deep/c@main
+    - id: leafy
+      if: inputs.go == 'yes'
+      uses: deep/c@main
 `,
 	})
 
@@ -277,6 +279,18 @@ runs:
 	assert.Equal(t, "Middle", specs[0].Name)
 	assert.Equal(t, "Leaf", specs[1].Name)
 	assert.Equal(t, "Top", specs[2].Name)
+
+	// Each composite is a frame nested in the one that uses it, under the
+	// using step's ID and if: (#21).
+	a, b, c := specs[2].Frame, specs[0].Frame, specs[1].Frame
+	require.NotNil(t, a)
+	assert.Nil(t, a.Parent)
+	assert.Same(t, a, b.Parent)
+	assert.Equal(t, "__0", b.StepID)
+	assert.Same(t, b, c.Parent)
+	assert.Equal(t, "leafy", c.StepID)
+	assert.Equal(t, "inputs.go == 'yes'", c.If)
+	assert.Equal(t, "__1", specs[2].FrameStepID)
 }
 
 // setupActionRepoAt creates a bare git repo in an existing baseDir.

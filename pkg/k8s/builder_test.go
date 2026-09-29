@@ -837,3 +837,27 @@ func TestBuildJob_ManifestCarriesLocalAction(t *testing.T) {
 	assert.Equal(t, ".github/actions/hello", manifest.Steps[0].LocalAction)
 	assert.Equal(t, map[string]string{"who": "x"}, manifest.Steps[0].With)
 }
+
+// Composite frames reach the manifest by ID, parents included, and each
+// spec names its frame, part ID and part if: (#21).
+func TestBuildManifest_CompositeFrames(t *testing.T) {
+	outer := &types.CompositeFrame{StepID: "comp", Inputs: map[string]string{"who": "${{ steps.a.outputs.x }}"},
+		Outputs: map[string]string{"y": "${{ steps.p.outputs.y }}"}}
+	inner := &types.CompositeFrame{Parent: outer, StepID: "nested", If: "inputs.go"}
+	manifest := buildManifest(JobConfig{Steps: []types.StepSpec{
+		{ID: "a", Script: "true"},
+		{ID: "comp", Script: "echo ${{ inputs.who }}", Frame: outer, FrameStepID: "p", PartIf: "true"},
+		{ID: "comp-1", Script: "true", Frame: inner, FrameStepID: "__0"},
+	}})
+	require.Len(t, manifest.Steps, 3)
+	assert.Empty(t, manifest.Steps[0].Frame)
+	assert.Equal(t, "echo ${{ inputs.who }}", manifest.Steps[1].Command)
+	assert.Equal(t, "p", manifest.Steps[1].FrameStepID)
+	assert.Equal(t, "true", manifest.Steps[1].PartIf)
+	o, i := manifest.Steps[1].Frame, manifest.Steps[2].Frame
+	require.NotEmpty(t, o)
+	require.NotEqual(t, o, i)
+	assert.Equal(t, types.ManifestFrame{StepID: "comp", Inputs: outer.Inputs, Outputs: outer.Outputs}, manifest.Frames[o])
+	assert.Equal(t, types.ManifestFrame{Parent: o, StepID: "nested", If: "inputs.go"}, manifest.Frames[i])
+	assert.Nil(t, buildManifest(JobConfig{Steps: []types.StepSpec{{ID: "a"}}}).Frames)
+}

@@ -15,10 +15,12 @@ import (
 	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
 	"github.com/myers/drawbar/pkg/cache"
 	"github.com/myers/drawbar/pkg/config"
+	"github.com/myers/drawbar/pkg/expressions"
 	"github.com/myers/drawbar/pkg/k8s"
 	"github.com/myers/drawbar/pkg/labels"
 	"github.com/myers/drawbar/pkg/server"
 	"github.com/myers/drawbar/pkg/types"
+	"github.com/nektos/act/pkg/exprparser"
 	"github.com/nektos/act/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1301,4 +1303,22 @@ func TestJobNamespaces_All(t *testing.T) {
 	assert.Equal(t, []string{"jobs", "jobs-buildkit", "gitea"},
 		jobNamespaces{Default: "jobs", BuildKit: "jobs-buildkit", Legacy: []string{"gitea", "jobs"}}.all())
 	assert.Equal(t, []string{"jobs"}, jobNamespaces{Default: "jobs", BuildKit: "jobs"}.all())
+}
+
+// The snapshot cache's key and paths are read by the controller, so they
+// are evaluated here, in the job's static context, though the spec itself
+// stays raw for the entrypoint (#21).
+func TestInterpolateCacheInputs(t *testing.T) {
+	eval := expressions.NewEvaluator(&exprparser.EvaluationEnvironment{Github: &model.GithubContext{RefName: "main"}})
+	steps := []types.StepSpec{
+		{Script: "echo ${{ github.ref_name }}"},
+		{Env: map[string]string{"INPUT_KEY": "k-${{ github.ref_name }}", "INPUT_PATH": "target", "OTHER": "${{ github.ref_name }}"}},
+	}
+	out := interpolateCacheInputs(steps, eval)
+	key, paths, _, err := extractCacheInfo(out)
+	require.NoError(t, err)
+	assert.Equal(t, "k-main", key)
+	assert.Equal(t, []string{"target"}, paths)
+	assert.Equal(t, "${{ github.ref_name }}", out[1].Env["OTHER"])
+	assert.Equal(t, "k-${{ github.ref_name }}", steps[1].Env["INPUT_KEY"], "the spec itself is untouched")
 }

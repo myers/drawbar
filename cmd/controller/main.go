@@ -879,9 +879,10 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		taskCtx := task.GetContext().GetFields()
 		var actionsToClone []*actions.ActionMeta
 
-		// Create expression evaluator for interpolating scripts and env values.
-		// Note: if: conditions are NOT evaluated here — they are passed through
-		// to the entrypoint for runtime evaluation (supports failure()/always()/steps.*).
+		// The controller evaluates expressions only for what it reads
+		// itself (the snapshot cache's key and paths). Steps' scripts,
+		// env:, with: and if: are evaluated by the entrypoint as each step
+		// runs (#21).
 		evalEnv := expressions.BuildEnvironment(task, parsed.Env)
 		eval := expressions.NewEvaluator(evalEnv)
 
@@ -900,7 +901,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		load := func(ref *actions.ActionRef) (*actions.ActionMeta, error) {
 			return cfg.ActionCache.LoadAction(ref, resolvedActionsURL, actionToken)
 		}
-		workflowSteps, fetched, err := expandWorkflowSteps(parsed.Steps, eval, load, ectx)
+		workflowSteps, fetched, err := expandWorkflowSteps(parsed.Steps, load, ectx)
 		if err != nil {
 			slog.Error("failed to expand steps", "task_id", task.GetId(), "error", err)
 			reportFailure(ctx, cfg.ServerClient, task, "Failed "+err.Error())
@@ -1040,7 +1041,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		if snapMgr != nil {
 			var restoreKeys []string
 			var extractErr error
-			snapshotCacheKey, snapshotPaths, restoreKeys, extractErr = extractCacheInfo(steps)
+			snapshotCacheKey, snapshotPaths, restoreKeys, extractErr = extractCacheInfo(interpolateCacheInputs(steps, eval))
 			if extractErr != nil {
 				slog.Error("invalid cache path", "task_id", task.GetId(), "error", extractErr)
 				reportFailure(ctx, cfg.ServerClient, task, fmt.Sprintf("Invalid cache path: %v", extractErr))
@@ -1523,6 +1524,30 @@ func extractCacheInfo(steps []types.StepSpec) (key string, paths []string, resto
 		}
 	}
 	return key, paths, restoreKeys, nil
+}
+
+// interpolateCacheInputs returns steps with the cache inputs that
+// extractCacheInfo reads evaluated in the job's static context: the specs
+// themselves carry raw expressions for the entrypoint (#21).
+func interpolateCacheInputs(steps []types.StepSpec, eval *expressions.Evaluator) []types.StepSpec {
+	out := make([]types.StepSpec, len(steps))
+	for i, s := range steps {
+		out[i] = s
+		if _, ok := s.Env["INPUT_KEY"]; !ok {
+			continue
+		}
+		env := make(map[string]string, len(s.Env))
+		for k, v := range s.Env {
+			env[k] = v
+		}
+		for _, k := range []string{"INPUT_KEY", "INPUT_PATH", "INPUT_RESTORE-KEYS"} {
+			if v, ok := env[k]; ok {
+				env[k] = eval.Interpolate(v)
+			}
+		}
+		out[i].Env = env
+	}
+	return out
 }
 
 // hasTraversal reports whether any segment of the path is "..". Uses
