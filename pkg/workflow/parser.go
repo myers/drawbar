@@ -23,6 +23,9 @@ type ParsedJob struct {
 	Matrix   map[string]any
 	Strategy map[string]any
 	Inputs   map[string]any
+	// RunDefaults are the defaults.run of the job's run: steps: the job's
+	// shell and working-directory, each over the workflow's (#23).
+	RunDefaults model.RunDefaults
 }
 
 // ParseTask extracts the single job from a Forgejo task's workflow payload.
@@ -57,18 +60,31 @@ func ParseTask(task *runnerv1.Task) (*ParsedJob, error) {
 	}
 
 	return &ParsedJob{
-		JobID:     jobID,
-		Name:      job.Name,
-		RunsOn:    job.RunsOn(),
-		Steps:     job.Steps,
-		Env:       job.Environment(),
-		Container: job.Container(),
-		Services:  job.Services,
-		Workflow:  workflow,
-		Matrix:    matrix,
-		Strategy:  strategy,
-		Inputs:    workflowInputs(workflow, task),
+		JobID:       jobID,
+		Name:        job.Name,
+		RunsOn:      job.RunsOn(),
+		Steps:       job.Steps,
+		Env:         job.Environment(),
+		Container:   job.Container(),
+		Services:    job.Services,
+		Workflow:    workflow,
+		Matrix:      matrix,
+		Strategy:    strategy,
+		Inputs:      workflowInputs(workflow, task),
+		RunDefaults: runDefaults(workflow.Defaults.Run, job.Defaults.Run),
 	}, nil
+}
+
+// runDefaults returns the defaults.run a job's run: steps get: each of the
+// job's fields when set, else the workflow's.
+func runDefaults(wf, job model.RunDefaults) model.RunDefaults {
+	if job.Shell == "" {
+		job.Shell = wf.Shell
+	}
+	if job.WorkingDirectory == "" {
+		job.WorkingDirectory = wf.WorkingDirectory
+	}
+	return job
 }
 
 // matrixLeg returns the matrix and strategy contexts of job. Gitea expands

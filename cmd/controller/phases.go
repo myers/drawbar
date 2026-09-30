@@ -25,7 +25,10 @@ type actionLoader func(ref *actions.ActionRef) (*actions.ActionMeta, error)
 // for a step that expands to nothing, because a workflowStep's position is
 // the forge's step index. It also returns every action to fetch, nested ones
 // included.
-func expandWorkflowSteps(steps []*model.Step, load actionLoader, ectx *actions.ExpandCtx) ([]workflowStep, []*actions.ActionMeta, error) {
+//
+// A run: step's shell: and working-directory: default to defaults.run, the
+// job's over the workflow's (#23); an action's parts never take them.
+func expandWorkflowSteps(steps []*model.Step, defaults model.RunDefaults, load actionLoader, ectx *actions.ExpandCtx) ([]workflowStep, []*actions.ActionMeta, error) {
 	var toFetch []*actions.ActionMeta
 	out := make([]workflowStep, len(steps))
 	for workflowIdx, step := range steps {
@@ -52,13 +55,21 @@ func expandWorkflowSteps(steps []*model.Step, load actionLoader, ectx *actions.E
 			if name == "" {
 				name = fmt.Sprintf("Run %s", truncate(step.Run, 40))
 			}
+			shell, workDir := step.Shell, step.WorkingDirectory
+			if shell == "" {
+				shell = defaults.Shell
+			}
+			if workDir == "" {
+				workDir = defaults.WorkingDirectory
+			}
 			out[workflowIdx].Specs = []types.StepSpec{{
-				Name:            name,
-				Shell:           step.Shell,
-				Script:          step.Run,
-				Env:             step.GetEnv(),
-				ContinueOnError: continueOnError,
-				TimeoutMinutes:  timeout,
+				Name:             name,
+				Shell:            shell,
+				WorkingDirectory: workDir,
+				Script:           step.Run,
+				Env:              step.GetEnv(),
+				ContinueOnError:  continueOnError,
+				TimeoutMinutes:   timeout,
 			}}
 			continue
 		}
@@ -130,11 +141,13 @@ func expandWorkflowSteps(steps []*model.Step, load actionLoader, ectx *actions.E
 				f.StepID = stepID
 			}
 			out[workflowIdx].Specs = append(out[workflowIdx].Specs, types.StepSpec{
-				Name:   as.Name,
-				Stage:  as.Stage,
-				Shell:  as.Shell,
-				Script: as.Script,
-				Args:   as.Args,
+				Name:  as.Name,
+				Stage: as.Stage,
+				Shell: as.Shell,
+				// A composite's run: part's own working-directory.
+				WorkingDirectory: as.WorkingDirectory,
+				Script:           as.Script,
+				Args:             as.Args,
 				// A local action nested in a composite.
 				LocalAction:     as.LocalAction,
 				With:            as.With,

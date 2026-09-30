@@ -174,7 +174,7 @@ jobs:
 				assert.Equal(t, giteaJob.Steps[i].String(), parsed.Steps[i].String(), "step %d", i)
 			}
 
-			ws, _, err := expandWorkflowSteps(parsed.Steps, fakeActions, nil)
+			ws, _, err := expandWorkflowSteps(parsed.Steps, model.RunDefaults{}, fakeActions, nil)
 			require.NoError(t, err)
 			ordered := orderStepPhases(ws)
 
@@ -219,7 +219,7 @@ func TestExpandWorkflowSteps_RefusesContainerSteps(t *testing.T) {
 	}
 	for _, uses := range []string{"docker://alpine:3", "test/container@v1"} {
 		steps := []*model.Step{{Run: "echo before"}, {Uses: uses}}
-		_, _, err := expandWorkflowSteps(steps, load, nil)
+		_, _, err := expandWorkflowSteps(steps, model.RunDefaults{}, load, nil)
 		require.Error(t, err, uses)
 		assert.Contains(t, err.Error(), "does not support Docker container actions", uses)
 	}
@@ -233,7 +233,7 @@ func TestExpandWorkflowSteps_LocalAction(t *testing.T) {
 		{Uses: "actions/checkout@v4"},
 		{Uses: "./.github/actions/hello", With: map[string]string{"who": "${{ github.sha }}"}},
 	}
-	ws, toFetch, err := expandWorkflowSteps(steps, fakeCheckout, nil)
+	ws, toFetch, err := expandWorkflowSteps(steps, model.RunDefaults{}, fakeCheckout, nil)
 	require.NoError(t, err)
 	require.Len(t, toFetch, 1, "only the remote action is fetched")
 	require.Len(t, ws[1].Specs, 2)
@@ -248,7 +248,7 @@ func TestExpandWorkflowSteps_LocalAction(t *testing.T) {
 	assert.Equal(t, ".github/actions/hello", ordered[len(ordered)-2].LocalAction, "local post runs before checkout's post")
 
 	for _, uses := range []string{"./../outside", "not-a-ref"} {
-		_, _, err := expandWorkflowSteps([]*model.Step{{Uses: uses}}, fakeCheckout, nil)
+		_, _, err := expandWorkflowSteps([]*model.Step{{Uses: uses}}, model.RunDefaults{}, fakeCheckout, nil)
 		assert.Error(t, err, uses)
 	}
 }
@@ -281,7 +281,7 @@ jobs:
           who: ${{ env.FOO }}
 `))
 	require.NoError(t, err)
-	ws, _, err := expandWorkflowSteps(wf.GetJob("j").Steps, fakeActions, nil)
+	ws, _, err := expandWorkflowSteps(wf.GetJob("j").Steps, model.RunDefaults{}, fakeActions, nil)
 	require.NoError(t, err)
 	run := ws[1].Specs[0]
 	assert.Equal(t, "echo ${{ steps.a.outputs.x }} ${{ github.sha }}", run.Script)
@@ -292,4 +292,43 @@ jobs:
 	require.NotNil(t, f)
 	assert.Equal(t, "comp", f.StepID)
 	assert.Equal(t, "${{ env.FOO }}", f.Inputs["who"])
+}
+
+// defaults.run reach a workflow's run: steps, the step's own shell: and
+// working-directory: winning; a remote composite's run: parts keep their
+// own and never see the defaults (#23).
+func TestExpandWorkflowSteps_RunDefaults(t *testing.T) {
+	wf, err := model.ReadWorkflow(strings.NewReader(`
+on: push
+jobs:
+  j:
+    runs-on: x
+    steps:
+      - run: pwd
+      - run: pwd
+        shell: python
+        working-directory: other/${{ github.sha }}
+      - uses: test/composite@v1
+`))
+	require.NoError(t, err)
+	load := func(ref *actions.ActionRef) (*actions.ActionMeta, error) {
+		return &actions.ActionMeta{Ref: ref, Dir: ref.ActionDir(), Action: &model.Action{Runs: model.ActionRuns{
+			Using: model.ActionRunsUsingComposite,
+			Steps: []model.Step{
+				{Run: "echo a", Shell: "sh", WorkingDirectory: "${{ inputs.dir }}"},
+				{Run: "echo b"},
+			},
+		}}}, nil
+	}
+	ws, _, err := expandWorkflowSteps(wf.GetJob("j").Steps, model.RunDefaults{Shell: "bash", WorkingDirectory: "sub"}, load, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "bash", ws[0].Specs[0].Shell)
+	assert.Equal(t, "sub", ws[0].Specs[0].WorkingDirectory)
+	assert.Equal(t, "python", ws[1].Specs[0].Shell)
+	assert.Equal(t, "other/${{ github.sha }}", ws[1].Specs[0].WorkingDirectory, "raw, for the entrypoint")
+	require.Len(t, ws[2].Specs, 2)
+	assert.Equal(t, "sh", ws[2].Specs[0].Shell)
+	assert.Equal(t, "${{ inputs.dir }}", ws[2].Specs[0].WorkingDirectory)
+	assert.Equal(t, "", ws[2].Specs[1].Shell, "a composite part doesn't take defaults.run")
+	assert.Equal(t, "", ws[2].Specs[1].WorkingDirectory)
 }

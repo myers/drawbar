@@ -23,7 +23,10 @@ Three top-level pieces:
   It reads `/shim/manifest.json`, executes each step inside the runner
   container, evaluates each step's `${{ }}` expressions (`if:`, `run:`, `env:`,
   `with:`) just before it runs, accumulates `$GITHUB_ENV` /
-  `$GITHUB_PATH` / `$GITHUB_OUTPUT` between steps, and writes a
+  `$GITHUB_PATH` / `$GITHUB_OUTPUT` between steps, runs each `run:` step in
+  its `shell:` and `working-directory:` (the controller folds in
+  `defaults.run`, job over workflow; an action's parts keep their own, #23),
+  and writes a
   `/shim/state.jsonl` lifecycle stream the controller parses out-of-band
   (so steps can't fake their state via stdout).
 - **Cache server** (`cmd/cache/`, `pkg/cache/`) — HTTP server on `:9300`

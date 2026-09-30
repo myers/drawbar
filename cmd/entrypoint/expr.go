@@ -159,6 +159,7 @@ type stepInputs struct {
 	command  string
 	env      map[string]string // frames' env: and the step's own
 	with     map[string]string
+	workDir  string // the step's working-directory, absolute; "" for the workspace
 	partSkip bool   // the part's own if: (or its frame's) is false
 	skipIf   string // that if:
 }
@@ -205,6 +206,13 @@ func (x *exprState) prepare(step StepDef, jobEnv map[string]string) (stepInputs,
 	}
 	if in.with, err = ev.InterpolateMapStrict(step.With); err != nil {
 		return in, fmt.Errorf("with %w", err)
+	}
+	if step.WorkingDirectory != "" {
+		wd, err := ev.InterpolateStrict(step.WorkingDirectory)
+		if err != nil {
+			return in, fmt.Errorf("working-directory: %w", err)
+		}
+		in.workDir = resolveWorkDir(step.WorkDir, wd)
 	}
 	in.env = mergeMaps(s.frameEnv, env)
 	return in, nil

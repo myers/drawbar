@@ -245,6 +245,14 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		case exprErr != nil:
 			fmt.Fprintf(os.Stderr, "error: step %d (%s): evaluating expressions: %v\n", i, step.Name, exprErr)
 			exitCode = 1
+		case in.workDir != "" && step.LocalAction == "":
+			if err := checkWorkDir(in.workDir); err != nil {
+				fmt.Fprintf(os.Stderr, "error: step %d (%s): %v\n", i, step.Name, err)
+				exitCode = 1
+				break
+			}
+			run.WorkDir = in.workDir
+			exitCode = executeStep(stepCtx, run, env)
 		case step.LocalAction != "":
 			exitCode = runLocalActionStep(stepCtx, run, env, manifest.Context, localPosts[step.Group])
 		default:
@@ -395,25 +403,14 @@ func executeStep(ctx context.Context, step StepDef, env map[string]string) int {
 		// Direct exec mode: no shell involved, immune to injection.
 		cmd = exec.CommandContext(ctx, step.Args[0], step.Args[1:]...)
 	} else {
-		// Shell mode for user-defined run: steps.
-		shell := step.Shell
-		if shell == "" {
-			shell = "sh"
+		// Shell mode for run: steps.
+		argv, cleanup, err := shellCommand(step.Shell, step.Command, env["RUNNER_TEMP"])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
 		}
-
-		switch shell {
-		case "bash":
-			// Match GitHub Actions: bash steps run with -eo pipefail so
-			// upstream failures in pipelines aren't silently swallowed.
-			// --noprofile --norc keeps behavior reproducible across base
-			// images by ignoring /etc/profile and ~/.bashrc.
-			cmd = exec.CommandContext(ctx, "/bin/bash",
-				"--noprofile", "--norc", "-eo", "pipefail", "-c", step.Command)
-		case "python":
-			cmd = exec.CommandContext(ctx, "python3", "-c", step.Command)
-		default:
-			cmd = exec.CommandContext(ctx, "/bin/sh", "-e", "-c", step.Command)
-		}
+		defer cleanup()
+		cmd = exec.CommandContext(ctx, argv[0], argv[1:]...)
 	}
 
 	cmd.Dir = step.WorkDir

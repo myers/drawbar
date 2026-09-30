@@ -861,3 +861,15 @@ func TestBuildManifest_CompositeFrames(t *testing.T) {
 	assert.Equal(t, types.ManifestFrame{Parent: o, StepID: "nested", If: "inputs.go"}, manifest.Frames[i])
 	assert.Nil(t, buildManifest(JobConfig{Steps: []types.StepSpec{{ID: "a"}}}).Frames)
 }
+
+// A step's working-directory reaches the entrypoint raw, the workspace
+// staying its WorkDir (#23).
+func TestBuildManifest_WorkingDirectory(t *testing.T) {
+	manifest := buildManifest(JobConfig{Steps: []types.StepSpec{
+		{ID: "a", Script: "pwd", Shell: "sh -e {0}", WorkingDirectory: "sub/${{ github.sha }}"},
+	}})
+	require.Len(t, manifest.Steps, 1)
+	assert.Equal(t, "/workspace", manifest.Steps[0].WorkDir)
+	assert.Equal(t, "sub/${{ github.sha }}", manifest.Steps[0].WorkingDirectory)
+	assert.Equal(t, "sh -e {0}", manifest.Steps[0].Shell)
+}

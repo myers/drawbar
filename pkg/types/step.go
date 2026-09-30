@@ -17,17 +17,24 @@ const (
 )
 
 type StepSpec struct {
-	ID        string
-	Stage     string // StageMain, StagePre or StagePost
-	Group     string // ID of the workflow step this spec came from; set by the controller
-	Report    *int   // forge step this spec reports against; see ManifestStep.Report
-	Partial   bool   // more specs of the same forge step follow; see ManifestStep.Partial
-	Name      string
-	Shell     string // "sh", "bash", "python"
-	Script    string
-	Args      []string // direct exec mode (no shell); mutually exclusive with Script
-	Env       map[string]string
-	ActionDir string // if set, mount this action from cache PVC
+	ID      string
+	Stage   string // StageMain, StagePre or StagePost
+	Group   string // ID of the workflow step this spec came from; set by the controller
+	Report  *int   // forge step this spec reports against; see ManifestStep.Report
+	Partial bool   // more specs of the same forge step follow; see ManifestStep.Partial
+	Name    string
+	// Shell is the step's shell: a built-in name ("sh", "bash", "python",
+	// "pwsh") or a `command [options] {0}` template; empty is `sh -e`.
+	// WorkingDirectory is where a run: step runs, raw (it may hold ${{ }}
+	// expressions) and relative to the workspace unless absolute; empty is
+	// the workspace. For a workflow run: step the controller has already
+	// chosen these over the job's and the workflow's defaults.run (#23).
+	Shell            string
+	WorkingDirectory string
+	Script           string
+	Args             []string // direct exec mode (no shell); mutually exclusive with Script
+	Env              map[string]string
+	ActionDir        string // if set, mount this action from cache PVC
 	// LocalAction is the workspace-relative directory of a local action
 	// (`uses: ./path`), and With its interpolated inputs. The entrypoint
 	// reads the action from the checked-out workspace when the step runs,
@@ -143,16 +150,19 @@ func (c *EvalContext) BuildEvalEnv() *exprparser.EvaluationEnvironment {
 
 // ManifestStep describes a step in the manifest.
 type ManifestStep struct {
-	ID              string            `json:"id"`
-	Name            string            `json:"name"`
-	Command         string            `json:"command"`
-	Args            []string          `json:"args,omitempty"` // direct exec mode (no shell)
-	Shell           string            `json:"shell"`          // "sh", "bash", "python"
-	Env             map[string]string `json:"env"`
-	WorkDir         string            `json:"workdir"`
-	ContinueOnError bool              `json:"continueOnError"`
-	If              string            `json:"if,omitempty"`             // raw expression for runtime evaluation
-	TimeoutMinutes  float64           `json:"timeoutMinutes,omitempty"` // 0 means no per-step timeout
+	ID      string            `json:"id"`
+	Name    string            `json:"name"`
+	Command string            `json:"command"`
+	Args    []string          `json:"args,omitempty"` // direct exec mode (no shell)
+	Shell   string            `json:"shell"`          // see StepSpec.Shell
+	Env     map[string]string `json:"env"`
+	WorkDir string            `json:"workdir"` // the workspace
+	// WorkingDirectory is StepSpec.WorkingDirectory: raw, relative to
+	// WorkDir unless absolute, evaluated just before the step runs (#23).
+	WorkingDirectory string  `json:"workingDirectory,omitempty"`
+	ContinueOnError  bool    `json:"continueOnError"`
+	If               string  `json:"if,omitempty"`             // raw expression for runtime evaluation
+	TimeoutMinutes   float64 `json:"timeoutMinutes,omitempty"` // 0 means no per-step timeout
 	// Stage and Group tie the pre, main and post specs of one workflow step
 	// together. The entrypoint shares GITHUB_STATE across a group as STATE_*
 	// env vars, and skips a post spec whose main spec (ID == Group) never ran.

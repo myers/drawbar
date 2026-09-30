@@ -180,3 +180,37 @@ jobs:
 	require.NoError(t, err)
 	assert.Equal(t, map[string]any{"who": "nobody", "n": "3"}, parsed.Inputs)
 }
+
+// defaults.run: the job's shell and working-directory each win over the
+// workflow's, field by field (#23).
+func TestParseTask_RunDefaults(t *testing.T) {
+	payload := []byte(`on: push
+defaults:
+  run:
+    shell: bash
+    working-directory: sub
+jobs:
+  j:
+    runs-on: x
+    defaults:
+      run:
+        working-directory: sub/deeper
+    steps:
+      - run: pwd
+`)
+	parsed, err := ParseTask(&runnerv1.Task{WorkflowPayload: payload})
+	require.NoError(t, err)
+	assert.Equal(t, "bash", parsed.RunDefaults.Shell)
+	assert.Equal(t, "sub/deeper", parsed.RunDefaults.WorkingDirectory)
+
+	parsed, err = ParseTask(&runnerv1.Task{WorkflowPayload: []byte(`on: push
+jobs:
+  j:
+    runs-on: x
+    steps:
+      - run: pwd
+`)})
+	require.NoError(t, err)
+	assert.Equal(t, "", parsed.RunDefaults.Shell)
+	assert.Equal(t, "", parsed.RunDefaults.WorkingDirectory)
+}

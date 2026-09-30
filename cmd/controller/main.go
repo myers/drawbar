@@ -901,7 +901,7 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		load := func(ref *actions.ActionRef) (*actions.ActionMeta, error) {
 			return cfg.ActionCache.LoadAction(ref, resolvedActionsURL, actionToken)
 		}
-		workflowSteps, fetched, err := expandWorkflowSteps(parsed.Steps, load, ectx)
+		workflowSteps, fetched, err := expandWorkflowSteps(parsed.Steps, parsed.RunDefaults, load, ectx)
 		if err != nil {
 			slog.Error("failed to expand steps", "task_id", task.GetId(), "error", err)
 			reportFailure(ctx, cfg.ServerClient, task, "Failed "+err.Error())

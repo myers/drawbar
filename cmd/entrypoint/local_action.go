@@ -268,15 +268,17 @@ func (la *localAction) runComposite(ctx context.Context, uses, dir string, actio
 		var runErr error
 		switch {
 		case s.Run != "":
+			// A part's shell and working-directory are its own; the
+			// workflow's defaults.run don't reach into an action (#23).
 			workDir := la.root
 			if wd := ev.Interpolate(s.WorkingDirectory); wd != "" {
-				if filepath.IsAbs(wd) {
-					workDir = wd
-				} else {
-					workDir = filepath.Join(la.root, wd)
-				}
+				workDir = resolveWorkDir(la.root, wd)
 			}
-			if code := executeStep(ctx, StepDef{
+			if err := checkWorkDir(workDir); err != nil {
+				// Fails the part like a failing script would.
+				fmt.Fprintf(os.Stderr, "error: local action %s, step %s: %v\n", uses, name, err)
+				runErr = exitError{1}
+			} else if code := executeStep(ctx, StepDef{
 				Command: ev.Interpolate(s.Run),
 				Shell:   s.Shell,
 				WorkDir: workDir,

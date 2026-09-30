@@ -580,10 +580,13 @@ func (m *ActionMeta) compositeStepSpecs(stepWith map[string]string, stepEnv map[
 		var part []types.StepSpec
 		if step.Run != "" {
 			part = []types.StepSpec{{
-				Name:   step.Name,
-				Shell:  step.Shell,
-				Script: step.Run,
-				Env:    copyEnv(step.GetEnv()),
+				Name:  step.Name,
+				Shell: step.Shell,
+				// Relative to the workspace, raw: the entrypoint evaluates
+				// it in the composite's scope (#23).
+				WorkingDirectory: step.WorkingDirectory,
+				Script:           step.Run,
+				Env:              copyEnv(step.GetEnv()),
 			}}
 		} else if step.Uses != "" {
 			if err := RefuseContainerStep(step.Uses); err != nil {
