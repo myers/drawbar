@@ -28,6 +28,15 @@ type ServiceSpec struct {
 	Cmd             []string                // overrides Docker ENTRYPOINT
 	Args            []string                // overrides Docker CMD (appended to entrypoint)
 	SecurityContext *corev1.SecurityContext // nil = use default hardened context
+	// User and WorkingDir come from the service's --user and --workdir
+	// options (#27). nil/empty = the image's.
+	User       *ContainerUser
+	WorkingDir string
+	// Mounts are the service's volumes: and -v options (#27).
+	Mounts []WorkflowMount
+	// Resources replaces JobConfig.ServiceResources for this service (its
+	// --cpus/--memory, capped at those). nil = ServiceResources.
+	Resources *corev1.ResourceRequirements
 }
 
 // JobSecretMount describes a k8s Secret to mount into job pods.
@@ -70,6 +79,16 @@ type JobConfig struct {
 	// and every workflow can then pull with. Point it at an account without
 	// pull secrets.
 	ServiceAccountName string
+	// RunnerUser and RunnerWorkingDir are the job container's --user and
+	// --workdir options (#27). nil/empty = the image's USER and
+	// /workspace. Steps run in the workspace either way.
+	RunnerUser       *ContainerUser
+	RunnerWorkingDir string
+	// RunnerMounts are the job container's volumes: and -v options (#27).
+	RunnerMounts []WorkflowMount
+	// PullAuths are the job's credentials: (#27), each delivered in its own
+	// Secret (BuildPullSecrets) the pod lists in imagePullSecrets.
+	PullAuths []RegistryAuth
 }
 
 // Pull policies. A kubelet runs an image already in the node's store without
@@ -230,6 +249,11 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		}
 	}
 
+	// The workflow's own volumes (#27) are emptyDirs, capped like the
+	// workspace; never host paths.
+	var wfVolumes workflowVolumes
+	runnerWorkflowMounts := wfVolumes.mounts(cfg.RunnerMounts)
+
 	// Init containers.
 	initContainers := []corev1.Container{}
 
@@ -239,13 +263,19 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		if svc.SecurityContext != nil {
 			sc = svc.SecurityContext
 		}
+		resources := cfg.ServiceResources
+		if svc.Resources != nil {
+			resources = *svc.Resources
+		}
 		container := corev1.Container{
 			Name:            "svc-" + sanitizeK8sName(svc.Name),
 			Image:           svc.Image,
 			ImagePullPolicy: workflowPullPolicy,
 			RestartPolicy:   ptr.To(corev1.ContainerRestartPolicyAlways),
-			SecurityContext: sc,
-			Resources:       cfg.ServiceResources,
+			SecurityContext: withUser(sc, svc.User),
+			Resources:       resources,
+			WorkingDir:      svc.WorkingDir,
+			VolumeMounts:    wfVolumes.mounts(svc.Mounts),
 		}
 		for k, v := range svc.Env {
 			container.Env = append(container.Env, corev1.EnvVar{Name: k, Value: v})
@@ -363,6 +393,8 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		})
 	}
 
+	runnerMounts = append(runnerMounts, runnerWorkflowMounts...)
+
 	// Add job secret mounts to runner.
 	var envFrom []corev1.EnvFromSource
 	for _, secret := range cfg.JobSecrets {
@@ -383,16 +415,28 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		}
 	}
 
+	runnerDir := "/workspace"
+	if cfg.RunnerWorkingDir != "" {
+		runnerDir = cfg.RunnerWorkingDir
+	}
 	runner := corev1.Container{
 		Name:            "runner",
 		Image:           cfg.Image,
 		ImagePullPolicy: jobPullPolicy,
 		Command:         []string{"/shim/entrypoint", "run", "/shim/manifest.json"},
-		WorkingDir:      "/workspace",
+		WorkingDir:      runnerDir,
 		VolumeMounts:    runnerMounts,
 		EnvFrom:         envFrom,
-		SecurityContext: containerSecurity,
+		SecurityContext: withUser(containerSecurity, cfg.RunnerUser),
 		Resources:       cfg.RunnerResources,
+	}
+
+	for _, name := range wfVolumes.order {
+		volumes = append(volumes, corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{EmptyDir: workspace.DeepCopy()}})
+	}
+	var pullSecrets []corev1.LocalObjectReference
+	for i := range cfg.PullAuths {
+		pullSecrets = append(pullSecrets, corev1.LocalObjectReference{Name: PullSecretName(cfg.TaskID, i)})
 	}
 
 	job := &batchv1.Job{
@@ -419,6 +463,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 					// env describing the namespace's Services.
 					AutomountServiceAccountToken: ptr.To(false),
 					ServiceAccountName:           cfg.ServiceAccountName,
+					ImagePullSecrets:             pullSecrets,
 					EnableServiceLinks:           ptr.To(false),
 					RestartPolicy:                corev1.RestartPolicyNever,
 					InitContainers:               initContainers,

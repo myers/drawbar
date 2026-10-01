@@ -73,9 +73,20 @@ on success: snapshot workspace (optional)  ->  TTL cleanup
   `steps.*`, `job.*` and `env.*` from `$GITHUB_ENV` are known; the manifest
   carries them raw, with remote composite actions' scopes as frames (#21).
   The controller evaluates only what it reads itself: snapshot cache keys,
-  and the job's `container:` image and `services:` image, env, ports and cmd
-  (#26). A service env value from an expression reaches the container by
-  `secretKeyRef` into the manifest Secret; secrets are refused elsewhere.
+  and the job's `container:` and `services:` (#26). A service env value from
+  an expression reaches the container by `secretKeyRef` into the manifest
+  Secret, `container.env` reaches the steps in the manifest's base env
+  (below the job's `env:`), and `credentials:` go to per-task
+  `drawbar-pull-<task>-<n>` dockerconfigjson Secrets in the pod's
+  `imagePullSecrets`; secrets are refused elsewhere. The mapping of every
+  other container field (`cmd/controller/containerspec.go`, #27): a service's
+  `entrypoint:` is its command and `cmd:` its args; `options:` maps
+  `--user`, `--workdir`, `--entrypoint`, `--env` and `--cpus`/`--memory`
+  (capped at the configured limits), refuses flags that touch privileges or
+  the host (`--privileged`, `--cap-add`, `--network host`, host `-v`, ...)
+  with a task failure, and warns in the job log about the rest; `volumes:`
+  are emptyDirs (a named one shared across containers), never host paths.
+  Nothing is dropped silently.
 - `pkg/k8s/` — `client.go` (in/out-of-cluster client), `builder.go` (the
   canonical `BuildJob` that turns a parsed workflow into a `batchv1.Job`),
   `watcher.go` (pod watch + log stream).

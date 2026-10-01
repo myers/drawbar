@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,7 +24,6 @@ import (
 	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
 	"github.com/nektos/act/pkg/common"
 	"github.com/nektos/act/pkg/exprparser"
-	"github.com/nektos/act/pkg/model"
 
 	snapshotclient "github.com/kubernetes-csi/external-snapshotter/client/v8/clientset/versioned"
 
@@ -881,23 +879,29 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		evalCtx := buildEvalContext(task, parsed)
 		eval := expressions.NewEvaluator(evalCtx.BuildEvalEnv())
 
-		// container: and services: are interpolated before anything else
-		// is done for the job, so a bad expression fails it before any Job
-		// or PVC exists.
-		container, err := interpolateJobContainer(parsed.Container, eval)
+		// container: and services: are interpolated and mapped onto the
+		// pod before anything else is done for the job, so a bad
+		// expression or a refused option fails it before any Job or PVC
+		// exists (#26, #27).
+		var setup containerSetup
+		container, err := interpolateJobContainer(parsed.Container, eval, cfg.RunnerResources, &setup)
 		if err != nil {
-			slog.Error("failed to evaluate the job's container", "task_id", task.GetId(), "error", err)
-			reportFailure(ctx, cfg.ServerClient, task, fmt.Sprintf("Failed to evaluate %v", err))
+			slog.Error("failed to set up the job's container", "task_id", task.GetId(), "error", err)
+			reportFailure(ctx, cfg.ServerClient, task, fmt.Sprintf("Failed to set up the job container: %v", err))
 			return
 		}
-		services, err := convertServices(parsed.Services, eval)
+		services, err := convertServices(parsed.Services, eval, cfg.ServiceResources, &setup)
 		if err != nil {
-			slog.Error("failed to evaluate the job's services", "task_id", task.GetId(), "error", err)
-			reportFailure(ctx, cfg.ServerClient, task, fmt.Sprintf("Failed to evaluate %v", err))
+			slog.Error("failed to set up the job's services", "task_id", task.GetId(), "error", err)
+			reportFailure(ctx, cfg.ServerClient, task, fmt.Sprintf("Failed to set up the job's services: %v", err))
 			return
+		}
+		runner := jobContainer{Resources: cfg.RunnerResources}
+		if container != nil {
+			runner = *container
 		}
 
-		image, imageFromWorkflow := resolveJobImage(cfg.Labels, parsed.RunsOn, container)
+		image, imageFromWorkflow := resolveJobImage(cfg.Labels, parsed.RunsOn, runner.Image)
 		slog.Info("resolved image", "image", image, "from_workflow", imageFromWorkflow)
 
 		// Task context fields (used for action URL resolution, cache, etc.)
@@ -939,8 +943,16 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		// Create reporter with secret masking.
 		rep := reporter.New(cfg.ServerClient, task.GetId(), len(workflowSteps), 1*time.Second)
 		rep.SetSecrets(collectSecrets(task))
+		for _, v := range setup.masks {
+			rep.AddSecret(v)
+		}
 		rep.RunDaemon(ctx)
 		logResolvedActions(rep, actionsToClone)
+		// Whatever of container: and services: drawbar doesn't map is said
+		// in the job log, never dropped silently (#27).
+		for _, w := range setup.warnings {
+			rep.AddLog("Warning: " + w)
+		}
 
 		// Build k8s Job.
 		runID := ""
@@ -969,6 +981,13 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 
 		// Build base env (shared across all steps via manifest).
 		baseEnv := make(map[string]string)
+
+		// The job container's env (container.env, options' --env) is set
+		// for every step, below the job's env:, as on GitHub. It travels
+		// in the manifest Secret, never the pod spec (#27).
+		for k, v := range runner.Env {
+			baseEnv[k] = v
+		}
 
 		// Propagate job-level env: vars so they are available as real
 		// environment variables in every step (not just for expression interpolation).
@@ -1104,9 +1123,13 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			EvalContext:      evalCtx,
 			SnapshotPVCName:  snapshotPVCName,
 			SnapshotPaths:    snapshotPaths,
-			RunnerResources:  cfg.RunnerResources,
+			RunnerResources:  runner.Resources,
 			ServiceResources: cfg.ServiceResources,
 			SeccompProfile:   cfg.SeccompProfile,
+			RunnerUser:       runner.User,
+			RunnerWorkingDir: runner.WorkingDir,
+			RunnerMounts:     runner.Mounts,
+			PullAuths:        setup.pullAuths,
 
 			ImageFromWorkflow:  imageFromWorkflow,
 			ServiceAccountName: cfg.JobServiceAccount,
@@ -1128,8 +1151,17 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			return
 		}
 
-		// Create the Job and its manifest Secret.
-		created, err := k8s.CreateJob(ctx, cfg.K8sClient, k8sJob, manifestSecret)
+		// The job's credentials: go in their own pull Secrets (#27).
+		pullSecrets, err := k8s.BuildPullSecrets(jobCfg)
+		if err != nil {
+			slog.Error("failed to build pull secrets", "error", err)
+			rep.AddLog(fmt.Sprintf("Failed to build k8s job: %v", err))
+			rep.Close(ctx, runnerv1.Result_RESULT_FAILURE)
+			return
+		}
+
+		// Create the Job, its pull Secrets and its manifest Secret.
+		created, err := k8s.CreateJob(ctx, cfg.K8sClient, k8sJob, append(pullSecrets, manifestSecret)...)
 		if err != nil {
 			slog.Error("failed to create k8s job", "error", err)
 			rep.AddLog(fmt.Sprintf("Failed to create k8s job: %v", err))
@@ -1265,9 +1297,9 @@ func buildEvalContext(task *runnerv1.Task, job *workflow.ParsedJob) *types.EvalC
 // resolveJobImage picks the container image from labels or job-level
 // override, and reports whether the workflow chose it (`container:`) rather
 // than the operator's label.
-func resolveJobImage(l labels.Labels, runsOn []string, container *model.ContainerSpec) (image string, fromWorkflow bool) {
-	if container != nil && container.Image != "" {
-		return container.Image, true
+func resolveJobImage(l labels.Labels, runsOn []string, containerImage string) (image string, fromWorkflow bool) {
+	if containerImage != "" {
+		return containerImage, true
 	}
 	return l.PickPlatform(runsOn), false
 }
@@ -1286,95 +1318,6 @@ func collectSecrets(task *runnerv1.Task) []string {
 		secrets = append(secrets, rt)
 	}
 	return secrets
-}
-
-// interpolateJobContainer returns a copy of the job's container: with its
-// image interpolated (#26), the only field of it drawbar reads. Its
-// Credentials, Env, Options and Volumes are not supported and are left raw.
-func interpolateJobContainer(container *model.ContainerSpec, eval *expressions.Evaluator) (*model.ContainerSpec, error) {
-	if container == nil {
-		return nil, nil
-	}
-	out := *container
-	image, err := interpolateField(eval, "container.image", container.Image)
-	if err != nil {
-		return nil, err
-	}
-	out.Image = image
-	return &out, nil
-}
-
-// convertServices interpolates the job's services: (#26) and converts them
-// into k8s ServiceSpecs, in name order. Image, ports and cmd are evaluated
-// into the pod spec, so they may not reference secrets. Env values computed
-// from an expression go to SecretEnv, which reaches the container from the
-// task's manifest Secret: telling whether an expression yields a secret
-// (secrets.X, secrets['X'], toJSON(secrets), a need's output) isn't worth
-// the risk, and a literal value is already public in the workflow file.
-func convertServices(services map[string]*model.ContainerSpec, eval *expressions.Evaluator) ([]k8s.ServiceSpec, error) {
-	names := make([]string, 0, len(services))
-	for name := range services {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	var result []k8s.ServiceSpec
-	for _, name := range names {
-		spec := services[name]
-		if spec == nil {
-			continue
-		}
-		field := "services." + name
-		image, err := interpolateField(eval, field+".image", spec.Image)
-		if err != nil {
-			return nil, err
-		}
-		// An image that evaluates empty means no service, as on GitHub.
-		if image == "" {
-			continue
-		}
-		svc := k8s.ServiceSpec{Name: name, Image: image}
-		for k, v := range spec.Env {
-			if !strings.Contains(v, "${{") {
-				if svc.Env == nil {
-					svc.Env = map[string]string{}
-				}
-				svc.Env[k] = v
-				continue
-			}
-			out, err := eval.InterpolateStrict(v)
-			if err != nil {
-				return nil, fmt.Errorf("%s.env.%s: %w", field, k, err)
-			}
-			if svc.SecretEnv == nil {
-				svc.SecretEnv = map[string]string{}
-			}
-			svc.SecretEnv[k] = out
-		}
-		for _, c := range spec.Cmd {
-			out, err := interpolateField(eval, field+".cmd", c)
-			if err != nil {
-				return nil, err
-			}
-			svc.Cmd = append(svc.Cmd, out)
-		}
-		for _, p := range spec.Ports {
-			portStr, err := interpolateField(eval, field+".ports", p)
-			if err != nil {
-				return nil, err
-			}
-			port, err := k8s.ParseContainerPort(portStr)
-			if err != nil {
-				slog.Warn("invalid service port", "service", name, "port", portStr, "error", err)
-				continue
-			}
-			svc.Ports = append(svc.Ports, port)
-		}
-		if isBuildKitImage(svc.Image) {
-			applyBuildKitDefaults(&svc)
-		}
-		result = append(result, svc)
-	}
-	return result, nil
 }
 
 var (

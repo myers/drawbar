@@ -71,7 +71,7 @@ func TestCreateJob_SecretFailureDeletesJob(t *testing.T) {
 
 	_, err = CreateJob(context.Background(), client, job, secret)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "creating manifest secret")
+	assert.Contains(t, err.Error(), "creating secret drawbar-manifest-7")
 
 	jobs, err := client.BatchV1().Jobs("ns").List(context.Background(), metav1.ListOptions{})
 	require.NoError(t, err)

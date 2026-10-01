@@ -19,10 +19,12 @@ nothing else (drawbar#4). Before adding a verb, point at the call that needs it.
     volumesnapshots       pkg/snapshot create/get/list/delete (snapshot.enabled)
     secrets create        pkg/k8s CreateJob, the per-task manifest Secret
                           drawbar-manifest-<task> that keeps job secrets and
-                          tokens out of the pod spec (drawbar#7). create cannot
-                          be name-scoped. The Secret is owner-referenced to its
-                          Job, so the garbage collector deletes it and the
-                          controller needs no delete, get or update.
+                          tokens out of the pod spec (drawbar#7), and the
+                          dockerconfigjson pull Secrets drawbar-pull-<task>-<n>
+                          for a workflow's credentials: (drawbar#27). create
+                          cannot be name-scoped. The Secrets are owner-referenced
+                          to their Job, so the garbage collector deletes them and
+                          the controller needs no delete, get or update.
     secrets get           cmd/controller maskJobSecrets: reads each granted
                           jobSecret to mask its values in the job log
                           (drawbar#14); only the jobSecrets by name

@@ -79,37 +79,43 @@ func serviceSecretEnv(i int, svc ServiceSpec) []secretEnvVar {
 	return out
 }
 
-// CreateJob creates job, then its manifest Secret owned by it.
+// CreateJob creates job, then each of secrets (the pull Secrets and the
+// manifest Secret, manifest last) owned by it.
 //
 // The Job goes first because the owner reference needs its UID; its pod
-// waits in ContainerCreating until the Secret volume can be mounted, which
-// is the moment the Secret below lands. Owning the Secret by the Job means
-// the controller never deletes a Secret: the garbage collector removes it
-// when the Job goes (TTL, teardown or orphan cleanup), so the controller
-// needs only `create` on secrets. If the Secret cannot be created the Job
-// is deleted and the error returned.
-func CreateJob(ctx context.Context, client kubernetes.Interface, job *batchv1.Job, secret *corev1.Secret) (*batchv1.Job, error) {
+// waits in ContainerCreating until the manifest Secret volume can be
+// mounted, which is the moment the last Secret below lands. The kubelet
+// mounts volumes before it pulls images, so the pull Secrets, created
+// before the manifest, are there by the first pull. Owning the Secrets by
+// the Job means the controller never deletes a Secret: the garbage
+// collector removes them when the Job goes (TTL, teardown or orphan
+// cleanup), so the controller needs only `create` on secrets. If a Secret
+// cannot be created the Job is deleted, taking any created ones with it,
+// and the error returned.
+func CreateJob(ctx context.Context, client kubernetes.Interface, job *batchv1.Job, secrets ...*corev1.Secret) (*batchv1.Job, error) {
 	created, err := client.BatchV1().Jobs(job.Namespace).Create(ctx, job, metav1.CreateOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("creating job: %w", err)
 	}
-	secret = secret.DeepCopy()
-	secret.Namespace = created.Namespace
-	secret.OwnerReferences = []metav1.OwnerReference{{
-		APIVersion: "batch/v1",
-		Kind:       "Job",
-		Name:       created.Name,
-		UID:        created.UID,
-		Controller: ptr.To(true),
-	}}
-	if _, err := client.CoreV1().Secrets(secret.Namespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
-		propagation := metav1.DeletePropagationBackground
-		if delErr := client.BatchV1().Jobs(created.Namespace).Delete(ctx, created.Name, metav1.DeleteOptions{
-			PropagationPolicy: &propagation,
-		}); delErr != nil {
-			return nil, fmt.Errorf("creating manifest secret: %w (and deleting job %s: %v)", err, created.Name, delErr)
+	for _, secret := range secrets {
+		secret = secret.DeepCopy()
+		secret.Namespace = created.Namespace
+		secret.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: "batch/v1",
+			Kind:       "Job",
+			Name:       created.Name,
+			UID:        created.UID,
+			Controller: ptr.To(true),
+		}}
+		if _, err := client.CoreV1().Secrets(secret.Namespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
+			propagation := metav1.DeletePropagationBackground
+			if delErr := client.BatchV1().Jobs(created.Namespace).Delete(ctx, created.Name, metav1.DeleteOptions{
+				PropagationPolicy: &propagation,
+			}); delErr != nil {
+				return nil, fmt.Errorf("creating secret %s: %w (and deleting job %s: %v)", secret.Name, err, created.Name, delErr)
+			}
+			return nil, fmt.Errorf("creating secret %s: %w", secret.Name, err)
 		}
-		return nil, fmt.Errorf("creating manifest secret: %w", err)
 	}
 	return created, nil
 }

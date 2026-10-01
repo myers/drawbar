@@ -1305,3 +1305,144 @@ jobs:
 	defer env.fjs.mu.Unlock()
 	assert.Contains(t, strings.Join(env.fjs.logLines, "\n"), "container.image")
 }
+
+// The job container's env:, options and credentials: and a service's
+// entrypoint: reach the pod (#27): env through the manifest Secret below
+// the job's env:, credentials through a pull Secret the pod references,
+// none of their values in the Job; what isn't mapped is warned about in
+// the job log.
+func TestMakeTaskHandler_ContainerFields(t *testing.T) {
+	env := newHandlerTestEnv(t)
+	env.spawnPod("test-ns", 62)
+	const (
+		envSecret  = "hunter2-container-env"
+		pullSecret = "hunter2-registry-pass"
+	)
+	task := &runnerv1.Task{
+		Id: 62,
+		WorkflowPayload: []byte(`name: CI
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      SHARED: from-job
+    container:
+      image: fj.example.net/org/private:1
+      env:
+        FROM_CONTAINER: ${{ secrets.ENV_SECRET }}
+        SHARED: from-container
+      options: --workdir /tmp --user 1000 --health-cmd true
+      credentials:
+        username: robot
+        password: ${{ secrets.PULL_PASS }}
+    services:
+      echo:
+        image: busybox
+        entrypoint: /bin/sh -c
+        cmd: ["echo hi; sleep 600"]
+    steps:
+      - run: echo hi
+`),
+		Context: defaultTaskContext(),
+		Secrets: map[string]string{"ENV_SECRET": envSecret, "PULL_PASS": pullSecret},
+	}
+	handler := makeTaskHandler(TaskHandlerConfig{
+		K8sClient:    env.k8sClient,
+		ServerClient: env.forgejoClient,
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
+		Timeout:      5 * time.Minute,
+		WatchConfig:  defaultWatchConfig(),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	handler(ctx, task)
+	env.assertResult(runnerv1.Result_RESULT_SUCCESS)
+
+	jobs, err := env.k8sClient.BatchV1().Jobs("test-ns").List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, jobs.Items, 1)
+	job := jobs.Items[0]
+	spec := job.Spec.Template.Spec
+	runner := spec.Containers[0]
+	assert.Equal(t, "/tmp", runner.WorkingDir)
+	require.NotNil(t, runner.SecurityContext.RunAsUser)
+	assert.Equal(t, int64(1000), *runner.SecurityContext.RunAsUser)
+	var svc *corev1.Container
+	for i := range spec.InitContainers {
+		if spec.InitContainers[i].Name == "svc-echo" {
+			svc = &spec.InitContainers[i]
+		}
+	}
+	require.NotNil(t, svc)
+	assert.Equal(t, []string{"/bin/sh", "-c"}, svc.Command)
+	assert.Equal(t, []string{"echo hi; sleep 600"}, svc.Args)
+
+	jobJSON, err := json.Marshal(job)
+	require.NoError(t, err)
+	for _, v := range []string{envSecret, pullSecret} {
+		assert.NotContains(t, string(jobJSON), v)
+		assert.NotContains(t, string(jobJSON), base64.StdEncoding.EncodeToString([]byte(v)))
+	}
+
+	require.Equal(t, []corev1.LocalObjectReference{{Name: "drawbar-pull-62-0"}}, spec.ImagePullSecrets)
+	pull, err := env.k8sClient.CoreV1().Secrets("test-ns").Get(context.Background(), "drawbar-pull-62-0", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, corev1.SecretTypeDockerConfigJson, pull.Type)
+	require.Len(t, pull.OwnerReferences, 1)
+	assert.Equal(t, job.Name, pull.OwnerReferences[0].Name)
+	assert.Contains(t, string(pull.Data[corev1.DockerConfigJsonKey]), `"fj.example.net"`)
+	assert.Contains(t, string(pull.Data[corev1.DockerConfigJsonKey]), pullSecret)
+
+	var manifest struct {
+		BaseEnv map[string]string `json:"baseEnv"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(manifestJSON(t, env, "test-ns", 62)), &manifest))
+	assert.Equal(t, envSecret, manifest.BaseEnv["FROM_CONTAINER"])
+	assert.Equal(t, "from-job", manifest.BaseEnv["SHARED"], "the job's env: wins over container.env")
+
+	env.fjs.mu.Lock()
+	defer env.fjs.mu.Unlock()
+	assert.Contains(t, strings.Join(env.fjs.logLines, "\n"), "Warning: container.options: --health-cmd true is ignored")
+}
+
+// An option that would give the pod privileges fails the task with a
+// readable message before any Job exists (#27).
+func TestMakeTaskHandler_PrivilegedOptionRefused(t *testing.T) {
+	env := newHandlerTestEnv(t)
+	task := &runnerv1.Task{
+		Id: 63,
+		WorkflowPayload: []byte(`name: CI
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container:
+      image: debian
+      options: --privileged
+    steps:
+      - run: echo hi
+`),
+		Context: defaultTaskContext(),
+	}
+	handler := makeTaskHandler(TaskHandlerConfig{
+		K8sClient:    env.k8sClient,
+		ServerClient: env.forgejoClient,
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
+		Timeout:      5 * time.Minute,
+		WatchConfig:  defaultWatchConfig(),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	handler(ctx, task)
+	env.assertResult(runnerv1.Result_RESULT_FAILURE)
+
+	jobs, err := env.k8sClient.BatchV1().Jobs("test-ns").List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, jobs.Items)
+	env.fjs.mu.Lock()
+	defer env.fjs.mu.Unlock()
+	assert.Contains(t, strings.Join(env.fjs.logLines, "\n"), "container.options: --privileged is not allowed")
+}

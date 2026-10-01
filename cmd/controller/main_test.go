@@ -235,7 +235,7 @@ func TestConvertServices(t *testing.T) {
 		},
 	}
 
-	result, err := convertServices(services, testEvaluator(nil))
+	result, err := convertServices(services, testEvaluator(nil), corev1.ResourceRequirements{}, &containerSetup{})
 	require.NoError(t, err)
 
 	// nil and empty image should be skipped.
@@ -256,7 +256,7 @@ func TestConvertServices_InvalidPort(t *testing.T) {
 			Ports: []string{"not-a-port", "8080"},
 		},
 	}
-	result, err := convertServices(services, testEvaluator(nil))
+	result, err := convertServices(services, testEvaluator(nil), corev1.ResourceRequirements{}, &containerSetup{})
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 	// Only valid port should be included.
@@ -293,7 +293,7 @@ func TestConvertServices_Interpolates(t *testing.T) {
 			Cmd:   []string{"postgres", "-c", "x=${{ inputs.mode }}"},
 		},
 	}
-	result, err := convertServices(services, eval)
+	result, err := convertServices(services, eval, corev1.ResourceRequirements{}, &containerSetup{})
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 	svc := result[0]
@@ -301,7 +301,9 @@ func TestConvertServices_Interpolates(t *testing.T) {
 	assert.Equal(t, map[string]string{"PLAIN": "plain"}, svc.Env)
 	assert.Equal(t, map[string]string{"POSTGRES_PASSWORD": "hunter2", "MODE": "m-fast"}, svc.SecretEnv)
 	assert.Equal(t, []int32{5432}, svc.Ports)
-	assert.Equal(t, []string{"postgres", "-c", "x=fast"}, svc.Cmd)
+	// cmd: is the container's args, after the image's entrypoint (#27).
+	assert.Equal(t, []string{"postgres", "-c", "x=fast"}, svc.Args)
+	assert.Empty(t, svc.Cmd)
 	// The workflow's spec is left as it was.
 	assert.Equal(t, "postgres:${{ matrix.pg }}", services["db"].Image)
 }
@@ -311,7 +313,7 @@ func TestConvertServices_InterpolatedBuildKitImage(t *testing.T) {
 	eval := testEvaluator(&types.EvalContext{Matrix: map[string]any{"bk": "rootless"}})
 	result, err := convertServices(map[string]*model.ContainerSpec{
 		"bk": {Image: "moby/buildkit:${{ matrix.bk }}", Ports: []string{"1234"}},
-	}, eval)
+	}, eval, corev1.ResourceRequirements{}, &containerSetup{})
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 	assert.Equal(t, "moby/buildkit:rootless", result[0].Image)
@@ -321,7 +323,7 @@ func TestConvertServices_InterpolatedBuildKitImage(t *testing.T) {
 func TestConvertServices_ExpressionError(t *testing.T) {
 	_, err := convertServices(map[string]*model.ContainerSpec{
 		"db": {Image: "postgres", Env: map[string]string{"X": "${{ fromJSON('nope') }}"}},
-	}, testEvaluator(nil))
+	}, testEvaluator(nil), corev1.ResourceRequirements{}, &containerSetup{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "services.db.env.X")
 }
@@ -335,7 +337,7 @@ func TestConvertServices_SecretOutsideEnvRefused(t *testing.T) {
 		"ports": {Image: "a", Ports: []string{"${{ secrets['S'] }}"}},
 		"cmd":   {Image: "a", Cmd: []string{"run", "${{ toJSON(secrets) }}"}},
 	} {
-		_, err := convertServices(map[string]*model.ContainerSpec{"db": spec}, eval)
+		_, err := convertServices(map[string]*model.ContainerSpec{"db": spec}, eval, corev1.ResourceRequirements{}, &containerSetup{})
 		require.Error(t, err, field)
 		assert.Contains(t, err.Error(), "services.db."+field, field)
 		assert.Contains(t, err.Error(), "secrets", field)
@@ -351,19 +353,20 @@ func TestReferencesSecrets(t *testing.T) {
 
 func TestInterpolateJobContainer(t *testing.T) {
 	eval := testEvaluator(&types.EvalContext{Matrix: map[string]any{"deb": "trixie-slim"}})
-	got, err := interpolateJobContainer(&model.ContainerSpec{Image: "debian:${{ matrix.deb }}"}, eval)
+	none := corev1.ResourceRequirements{}
+	got, err := interpolateJobContainer(&model.ContainerSpec{Image: "debian:${{ matrix.deb }}"}, eval, none, &containerSetup{})
 	require.NoError(t, err)
 	assert.Equal(t, "debian:trixie-slim", got.Image)
 
-	got, err = interpolateJobContainer(nil, eval)
+	got, err = interpolateJobContainer(nil, eval, none, &containerSetup{})
 	require.NoError(t, err)
 	assert.Nil(t, got)
 
-	_, err = interpolateJobContainer(&model.ContainerSpec{Image: "debian:${{ fromJSON('x') }}"}, eval)
+	_, err = interpolateJobContainer(&model.ContainerSpec{Image: "debian:${{ fromJSON('x') }}"}, eval, none, &containerSetup{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "container.image")
 
-	_, err = interpolateJobContainer(&model.ContainerSpec{Image: "${{ secrets.REG }}/debian"}, eval)
+	_, err = interpolateJobContainer(&model.ContainerSpec{Image: "${{ secrets.REG }}/debian"}, eval, none, &containerSetup{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "secrets")
 }
@@ -484,31 +487,16 @@ func TestSelectJobSecrets(t *testing.T) {
 
 func TestResolveJobImage_FromLabels(t *testing.T) {
 	l := labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")}
-	image, fromWorkflow := resolveJobImage(l, []string{"ubuntu-latest"}, nil)
+	image, fromWorkflow := resolveJobImage(l, []string{"ubuntu-latest"}, "")
 	assert.Equal(t, "node:24", image)
 	assert.False(t, fromWorkflow)
 }
 
 func TestResolveJobImage_ContainerOverride(t *testing.T) {
 	l := labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")}
-	container := &model.ContainerSpec{Image: "custom:latest"}
-	image, fromWorkflow := resolveJobImage(l, []string{"ubuntu-latest"}, container)
+	image, fromWorkflow := resolveJobImage(l, []string{"ubuntu-latest"}, "custom:latest")
 	assert.Equal(t, "custom:latest", image)
 	assert.True(t, fromWorkflow, "container: image is the workflow's choice (#8)")
-}
-
-func TestResolveJobImage_NilContainer(t *testing.T) {
-	l := labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")}
-	image, _ := resolveJobImage(l, []string{"ubuntu-latest"}, nil)
-	assert.Equal(t, "node:24", image)
-}
-
-func TestResolveJobImage_EmptyContainerImage(t *testing.T) {
-	l := labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")}
-	container := &model.ContainerSpec{Image: ""}
-	image, fromWorkflow := resolveJobImage(l, []string{"ubuntu-latest"}, container)
-	assert.Equal(t, "node:24", image)
-	assert.False(t, fromWorkflow)
 }
 
 // --- collectSecrets ---
@@ -1262,7 +1250,7 @@ func TestConvertServices_BuildKitAutoDetect(t *testing.T) {
 		},
 	}
 
-	result, err := convertServices(services, testEvaluator(nil))
+	result, err := convertServices(services, testEvaluator(nil), corev1.ResourceRequirements{}, &containerSetup{})
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 	svc := result[0]
@@ -1298,13 +1286,12 @@ func TestConvertServices_BuildKitNoDoubleInject(t *testing.T) {
 		},
 	}
 
-	result, err := convertServices(services, testEvaluator(nil))
+	result, err := convertServices(services, testEvaluator(nil), corev1.ResourceRequirements{}, &containerSetup{})
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 
-	// The Cmd is set by the user (override entrypoint); Args should
-	// still get the flag since user set it in Cmd, not Args.
-	// But the auto-detect checks Args, so it will add it.
+	// cmd: is the service's args (#27), where the auto-detect looks, so
+	// the flag the user set is not added again.
 	count := 0
 	for _, arg := range result[0].Args {
 		if arg == "--oci-worker-no-process-sandbox" {
