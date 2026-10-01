@@ -754,3 +754,13 @@ func TestReporter_FinishStepAt_SkippedUsesEventTime(t *testing.T) {
 	assert.Equal(t, at, step.StartedAt.AsTime())
 	assert.Equal(t, at, step.StoppedAt.AsTime())
 }
+
+func TestFormatStepLogRanges(t *testing.T) {
+	assert.Equal(t, "[]", formatStepLogRanges(nil))
+	steps := []*runnerv1.StepState{
+		{LogIndex: 3, LogLength: 55},
+		{LogIndex: 0, LogLength: 0},
+		{LogIndex: 58, LogLength: 2},
+	}
+	assert.Equal(t, "0=3+55,1=0+0,2=58+2", formatStepLogRanges(steps))
+}

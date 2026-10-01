@@ -364,6 +364,7 @@ func (r *Reporter) flushState(ctx context.Context, final bool) error {
 			"final", final,
 			"job_result", state.Result.String(),
 			"steps", formatStepResults(state.Steps),
+			"log_ranges", formatStepLogRanges(state.Steps),
 			"req_bytes", len(reqBytes),
 			"req_sha256", hex.EncodeToString(digest[:8]),
 		}
@@ -431,6 +432,19 @@ func formatStepResults(steps []*runnerv1.StepState) string {
 	for i, s := range steps {
 		name := strings.TrimPrefix(s.GetResult().String(), "RESULT_")
 		parts[i] = fmt.Sprintf("%d=%s", i, name)
+	}
+	return strings.Join(parts, ",")
+}
+
+// formatStepLogRanges renders each step's log rows as "step=index+length",
+// e.g. "0=3+55,1=58+2": the rows the forge shows under that step (#24).
+func formatStepLogRanges(steps []*runnerv1.StepState) string {
+	if len(steps) == 0 {
+		return "[]"
+	}
+	parts := make([]string, len(steps))
+	for i, s := range steps {
+		parts[i] = fmt.Sprintf("%d=%d+%d", i, s.GetLogIndex(), s.GetLogLength())
 	}
 	return strings.Join(parts, ",")
 }
