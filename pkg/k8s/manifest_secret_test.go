@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -93,4 +94,46 @@ func TestCreateJob_JobFailureCreatesNoSecret(t *testing.T) {
 	secrets, err := client.CoreV1().Secrets("ns").List(context.Background(), metav1.ListOptions{})
 	require.NoError(t, err)
 	assert.Empty(t, secrets.Items)
+}
+
+// A service's SecretEnv reaches its container by secretKeyRef into the
+// task's manifest Secret; the value itself is never in the Job (#26).
+func TestBuildJob_ServiceSecretEnvFromManifestSecret(t *testing.T) {
+	cfg := manifestTestConfig()
+	cfg.Services = []ServiceSpec{
+		{Name: "db", Image: "postgres:16", Env: map[string]string{"PLAIN": "p"},
+			SecretEnv: map[string]string{"POSTGRES_PASSWORD": "hunter2-db", "B": "hunter2-b"}},
+		{Name: "cache", Image: "redis:7", SecretEnv: map[string]string{"TOKEN": "hunter2-cache"}},
+	}
+	job, err := BuildJob(cfg)
+	require.NoError(t, err)
+	secret, err := BuildManifestSecret(cfg)
+	require.NoError(t, err)
+
+	jobJSON, err := json.Marshal(job)
+	require.NoError(t, err)
+	for _, v := range []string{"hunter2-db", "hunter2-b", "hunter2-cache"} {
+		assert.NotContains(t, string(jobJSON), v)
+	}
+
+	got := map[string]string{}
+	for _, c := range job.Spec.Template.Spec.InitContainers {
+		for _, e := range c.Env {
+			if e.ValueFrom == nil {
+				assert.Equal(t, "PLAIN", e.Name)
+				assert.Equal(t, "p", e.Value)
+				continue
+			}
+			ref := e.ValueFrom.SecretKeyRef
+			require.NotNil(t, ref, "%s/%s", c.Name, e.Name)
+			assert.Equal(t, "drawbar-manifest-7", ref.Name)
+			assert.Empty(t, e.Value)
+			got[c.Name+"/"+e.Name] = string(secret.Data[ref.Key])
+		}
+	}
+	assert.Equal(t, map[string]string{
+		"svc-db/POSTGRES_PASSWORD": "hunter2-db",
+		"svc-db/B":                 "hunter2-b",
+		"svc-cache/TOKEN":          "hunter2-cache",
+	}, got)
 }

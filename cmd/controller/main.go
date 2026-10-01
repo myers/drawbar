@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -872,19 +874,35 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			"runs_on", parsed.RunsOn,
 		)
 
-		image, imageFromWorkflow := resolveJobImage(cfg.Labels, parsed.RunsOn, parsed.Container)
+		// The controller evaluates expressions only for what it reads
+		// itself: the job's container: and services: (#26) and the
+		// snapshot cache's key and paths. Steps' scripts, env:, with: and
+		// if: are evaluated by the entrypoint as each step runs (#21).
+		evalCtx := buildEvalContext(task, parsed)
+		eval := expressions.NewEvaluator(evalCtx.BuildEvalEnv())
+
+		// container: and services: are interpolated before anything else
+		// is done for the job, so a bad expression fails it before any Job
+		// or PVC exists.
+		container, err := interpolateJobContainer(parsed.Container, eval)
+		if err != nil {
+			slog.Error("failed to evaluate the job's container", "task_id", task.GetId(), "error", err)
+			reportFailure(ctx, cfg.ServerClient, task, fmt.Sprintf("Failed to evaluate %v", err))
+			return
+		}
+		services, err := convertServices(parsed.Services, eval)
+		if err != nil {
+			slog.Error("failed to evaluate the job's services", "task_id", task.GetId(), "error", err)
+			reportFailure(ctx, cfg.ServerClient, task, fmt.Sprintf("Failed to evaluate %v", err))
+			return
+		}
+
+		image, imageFromWorkflow := resolveJobImage(cfg.Labels, parsed.RunsOn, container)
 		slog.Info("resolved image", "image", image, "from_workflow", imageFromWorkflow)
 
 		// Task context fields (used for action URL resolution, cache, etc.)
 		taskCtx := task.GetContext().GetFields()
 		var actionsToClone []*actions.ActionMeta
-
-		// The controller evaluates expressions only for what it reads
-		// itself (the snapshot cache's key and paths). Steps' scripts,
-		// env:, with: and if: are evaluated by the entrypoint as each step
-		// runs (#21).
-		evalCtx := buildEvalContext(task, parsed)
-		eval := expressions.NewEvaluator(evalCtx.BuildEvalEnv())
 
 		// Resolve actions URL and token for action loading.
 		resolvedActionsURL := cfg.ActionsURL
@@ -935,7 +953,6 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			timeoutSecs = int64(cfg.Timeout.Seconds())
 		}
 
-		services := convertServices(parsed.Services)
 		if len(services) > 0 {
 			slog.Info("configured services", "count", len(services))
 		}
@@ -1271,20 +1288,80 @@ func collectSecrets(task *runnerv1.Task) []string {
 	return secrets
 }
 
-// convertServices converts parsed workflow services into k8s ServiceSpecs.
-func convertServices(services map[string]*model.ContainerSpec) []k8s.ServiceSpec {
+// interpolateJobContainer returns a copy of the job's container: with its
+// image interpolated (#26), the only field of it drawbar reads. Its
+// Credentials, Env, Options and Volumes are not supported and are left raw.
+func interpolateJobContainer(container *model.ContainerSpec, eval *expressions.Evaluator) (*model.ContainerSpec, error) {
+	if container == nil {
+		return nil, nil
+	}
+	out := *container
+	image, err := interpolateField(eval, "container.image", container.Image)
+	if err != nil {
+		return nil, err
+	}
+	out.Image = image
+	return &out, nil
+}
+
+// convertServices interpolates the job's services: (#26) and converts them
+// into k8s ServiceSpecs, in name order. Image, ports and cmd are evaluated
+// into the pod spec, so they may not reference secrets. Env values computed
+// from an expression go to SecretEnv, which reaches the container from the
+// task's manifest Secret: telling whether an expression yields a secret
+// (secrets.X, secrets['X'], toJSON(secrets), a need's output) isn't worth
+// the risk, and a literal value is already public in the workflow file.
+func convertServices(services map[string]*model.ContainerSpec, eval *expressions.Evaluator) ([]k8s.ServiceSpec, error) {
+	names := make([]string, 0, len(services))
+	for name := range services {
+		names = append(names, name)
+	}
+	sort.Strings(names)
 	var result []k8s.ServiceSpec
-	for name, spec := range services {
-		if spec == nil || spec.Image == "" {
+	for _, name := range names {
+		spec := services[name]
+		if spec == nil {
 			continue
 		}
-		svc := k8s.ServiceSpec{
-			Name:  name,
-			Image: spec.Image,
-			Env:   spec.Env,
-			Cmd:   spec.Cmd,
+		field := "services." + name
+		image, err := interpolateField(eval, field+".image", spec.Image)
+		if err != nil {
+			return nil, err
 		}
-		for _, portStr := range spec.Ports {
+		// An image that evaluates empty means no service, as on GitHub.
+		if image == "" {
+			continue
+		}
+		svc := k8s.ServiceSpec{Name: name, Image: image}
+		for k, v := range spec.Env {
+			if !strings.Contains(v, "${{") {
+				if svc.Env == nil {
+					svc.Env = map[string]string{}
+				}
+				svc.Env[k] = v
+				continue
+			}
+			out, err := eval.InterpolateStrict(v)
+			if err != nil {
+				return nil, fmt.Errorf("%s.env.%s: %w", field, k, err)
+			}
+			if svc.SecretEnv == nil {
+				svc.SecretEnv = map[string]string{}
+			}
+			svc.SecretEnv[k] = out
+		}
+		for _, c := range spec.Cmd {
+			out, err := interpolateField(eval, field+".cmd", c)
+			if err != nil {
+				return nil, err
+			}
+			svc.Cmd = append(svc.Cmd, out)
+		}
+		for _, p := range spec.Ports {
+			portStr, err := interpolateField(eval, field+".ports", p)
+			if err != nil {
+				return nil, err
+			}
 			port, err := k8s.ParseContainerPort(portStr)
 			if err != nil {
 				slog.Warn("invalid service port", "service", name, "port", portStr, "error", err)
@@ -1292,12 +1369,49 @@ func convertServices(services map[string]*model.ContainerSpec) []k8s.ServiceSpec
 			}
 			svc.Ports = append(svc.Ports, port)
 		}
-		if isBuildKitImage(spec.Image) {
+		if isBuildKitImage(svc.Image) {
 			applyBuildKitDefaults(&svc)
 		}
 		result = append(result, svc)
 	}
-	return result
+	return result, nil
+}
+
+var (
+	// exprBody matches the body of each ${{ }} expression in a value.
+	exprBody = regexp.MustCompile(`\$\{\{(.*?)\}\}`)
+	// secretsRef matches a use of the secrets context in an expression.
+	secretsRef = regexp.MustCompile(`(?i)\bsecrets\b`)
+)
+
+// referencesSecrets reports whether an expression in value uses the
+// secrets context. Text outside the expressions (an image named
+// org/secrets-tool) doesn't count.
+func referencesSecrets(value string) bool {
+	for _, m := range exprBody.FindAllStringSubmatch(value, -1) {
+		if secretsRef.MatchString(m[1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// interpolateField evaluates the ${{ }} expressions of a container field
+// the pod spec carries as a literal. Its error names field. A field that
+// references the secrets context is refused: its value would be readable
+// by anyone who can read jobs or pods (#7).
+func interpolateField(eval *expressions.Evaluator, field, value string) (string, error) {
+	if !strings.Contains(value, "${{") {
+		return value, nil
+	}
+	if referencesSecrets(value) {
+		return "", fmt.Errorf("%s: secrets can't be used here, the value would be visible in the pod spec; only a service's env: can carry a secret", field)
+	}
+	out, err := eval.InterpolateStrict(value)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", field, err)
+	}
+	return out, nil
 }
 
 // isBuildKitImage reports whether image is Docker Hub's moby/buildkit, at

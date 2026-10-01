@@ -1189,3 +1189,119 @@ jobs:
 		})
 	}
 }
+
+// The job's container: and services: are interpolated before the Job is
+// built (#26): a matrix image tag reaches the runner (pulled Always, as
+// the workflow's choice), a service's image is interpolated, and a
+// service env value from a secret reaches it through the manifest Secret,
+// never the Job.
+func TestMakeTaskHandler_InterpolatesContainerAndServices(t *testing.T) {
+	env := newHandlerTestEnv(t)
+	env.spawnPod("test-ns", 60)
+	const secretValue = "s3cr3t-for-issue-26"
+	task := &runnerv1.Task{
+		Id: 60,
+		WorkflowPayload: []byte(`name: CI
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        deb: [trixie-slim]
+        pg: ["16"]
+    container:
+      image: debian:${{ matrix.deb }}
+    services:
+      db:
+        image: postgres:${{ matrix.pg }}-alpine
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.DB_PASS }}
+        ports:
+          - 5432
+    steps:
+      - run: echo hi
+`),
+		Context: defaultTaskContext(),
+		Secrets: map[string]string{"DB_PASS": secretValue},
+	}
+	handler := makeTaskHandler(TaskHandlerConfig{
+		K8sClient:    env.k8sClient,
+		ServerClient: env.forgejoClient,
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
+		Timeout:      5 * time.Minute,
+		WatchConfig:  defaultWatchConfig(),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	handler(ctx, task)
+	env.assertResult(runnerv1.Result_RESULT_SUCCESS)
+
+	jobs, err := env.k8sClient.BatchV1().Jobs("test-ns").List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, jobs.Items, 1)
+	spec := jobs.Items[0].Spec.Template.Spec
+	assert.Equal(t, "debian:trixie-slim", spec.Containers[0].Image)
+	assert.Equal(t, corev1.PullAlways, spec.Containers[0].ImagePullPolicy)
+
+	var svc *corev1.Container
+	for i := range spec.InitContainers {
+		if spec.InitContainers[i].Name == "svc-db" {
+			svc = &spec.InitContainers[i]
+		}
+	}
+	require.NotNil(t, svc)
+	assert.Equal(t, "postgres:16-alpine", svc.Image)
+	require.Len(t, svc.Env, 1)
+	ref := svc.Env[0].ValueFrom.SecretKeyRef
+	require.NotNil(t, ref)
+
+	jobJSON, err := json.Marshal(jobs.Items[0])
+	require.NoError(t, err)
+	assert.NotContains(t, string(jobJSON), secretValue)
+	assert.NotContains(t, string(jobJSON), base64.StdEncoding.EncodeToString([]byte(secretValue)))
+
+	secret, err := env.k8sClient.CoreV1().Secrets("test-ns").Get(context.Background(), ref.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, secretValue, string(secret.Data[ref.Key]))
+}
+
+// An expression in container: or services: that doesn't evaluate fails
+// the task, naming the field, before any Job is created (#26).
+func TestMakeTaskHandler_ContainerExpressionErrorFailsBeforeJob(t *testing.T) {
+	env := newHandlerTestEnv(t)
+	task := &runnerv1.Task{
+		Id: 61,
+		WorkflowPayload: []byte(`name: CI
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container:
+      image: debian:${{ fromJSON('not json') }}
+    steps:
+      - run: echo hi
+`),
+		Context: defaultTaskContext(),
+	}
+	handler := makeTaskHandler(TaskHandlerConfig{
+		K8sClient:    env.k8sClient,
+		ServerClient: env.forgejoClient,
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
+		Timeout:      5 * time.Minute,
+		WatchConfig:  defaultWatchConfig(),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	handler(ctx, task)
+	env.assertResult(runnerv1.Result_RESULT_FAILURE)
+
+	jobs, err := env.k8sClient.BatchV1().Jobs("test-ns").List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, jobs.Items)
+	env.fjs.mu.Lock()
+	defer env.fjs.mu.Unlock()
+	assert.Contains(t, strings.Join(env.fjs.logLines, "\n"), "container.image")
+}

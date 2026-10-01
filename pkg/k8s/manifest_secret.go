@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -37,6 +38,12 @@ func BuildManifestSecret(cfg JobConfig) (*corev1.Secret, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshaling manifest: %w", err)
 	}
+	data := map[string][]byte{ManifestKey: manifestJSON}
+	for i, svc := range cfg.Services {
+		for _, e := range serviceSecretEnv(i, svc) {
+			data[e.key] = []byte(e.value)
+		}
+	}
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      ManifestSecretName(cfg.TaskID),
@@ -45,8 +52,31 @@ func BuildManifestSecret(cfg JobConfig) (*corev1.Secret, error) {
 		},
 		Type:      corev1.SecretTypeOpaque,
 		Immutable: ptr.To(true),
-		Data:      map[string][]byte{ManifestKey: manifestJSON},
+		Data:      data,
 	}, nil
+}
+
+// secretEnvVar is one service SecretEnv entry and its key in the manifest
+// Secret.
+type secretEnvVar struct {
+	name, key, value string
+}
+
+// serviceSecretEnv lists the SecretEnv of cfg.Services[i], sorted by name,
+// with the manifest Secret key each is stored under. Env names may hold
+// characters a Secret key can't, so the key is positional:
+// service-<i>-env-<j>.
+func serviceSecretEnv(i int, svc ServiceSpec) []secretEnvVar {
+	names := make([]string, 0, len(svc.SecretEnv))
+	for name := range svc.SecretEnv {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]secretEnvVar, len(names))
+	for j, name := range names {
+		out[j] = secretEnvVar{name: name, key: fmt.Sprintf("service-%d-env-%d", i, j), value: svc.SecretEnv[name]}
+	}
+	return out
 }
 
 // CreateJob creates job, then its manifest Secret owned by it.

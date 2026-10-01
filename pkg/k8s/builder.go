@@ -16,9 +16,14 @@ import (
 
 // ServiceSpec describes a service container (sidecar) for a workflow job.
 type ServiceSpec struct {
-	Name            string
-	Image           string
-	Env             map[string]string
+	Name  string
+	Image string
+	Env   map[string]string
+	// SecretEnv is env the container reads from the task's manifest Secret
+	// by secretKeyRef, so its values stay out of the Job and pod spec
+	// (#26). The controller puts every value computed from an expression
+	// here, since one may carry a secret.
+	SecretEnv       map[string]string
 	Ports           []int32
 	Cmd             []string                // overrides Docker ENTRYPOINT
 	Args            []string                // overrides Docker CMD (appended to entrypoint)
@@ -229,7 +234,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 	initContainers := []corev1.Container{}
 
 	// 1. Service sidecars.
-	for _, svc := range cfg.Services {
+	for i, svc := range cfg.Services {
 		sc := containerSecurity
 		if svc.SecurityContext != nil {
 			sc = svc.SecurityContext
@@ -244,6 +249,15 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		}
 		for k, v := range svc.Env {
 			container.Env = append(container.Env, corev1.EnvVar{Name: k, Value: v})
+		}
+		for _, e := range serviceSecretEnv(i, svc) {
+			container.Env = append(container.Env, corev1.EnvVar{
+				Name: e.name,
+				ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: ManifestSecretName(cfg.TaskID)},
+					Key:                  e.key,
+				}},
+			})
 		}
 		for _, port := range svc.Ports {
 			container.Ports = append(container.Ports, corev1.ContainerPort{ContainerPort: port})

@@ -69,7 +69,10 @@ on success: snapshot workspace (optional)  ->  TTL cleanup
   Steps' expressions are evaluated shim-side (`cmd/entrypoint/expr.go`), where
   `steps.*`, `job.*` and `env.*` from `$GITHUB_ENV` are known; the manifest
   carries them raw, with remote composite actions' scopes as frames (#21).
-  The controller evaluates only what it reads itself (snapshot cache keys).
+  The controller evaluates only what it reads itself: snapshot cache keys,
+  and the job's `container:` image and `services:` image, env, ports and cmd
+  (#26). A service env value from an expression reaches the container by
+  `secretKeyRef` into the manifest Secret; secrets are refused elsewhere.
 - `pkg/k8s/` — `client.go` (in/out-of-cluster client), `builder.go` (the
   canonical `BuildJob` that turns a parsed workflow into a `batchv1.Job`),
   `watcher.go` (pod watch + log stream).

@@ -235,7 +235,8 @@ func TestConvertServices(t *testing.T) {
 		},
 	}
 
-	result := convertServices(services)
+	result, err := convertServices(services, testEvaluator(nil))
+	require.NoError(t, err)
 
 	// nil and empty image should be skipped.
 	assert.Len(t, result, 2)
@@ -255,11 +256,116 @@ func TestConvertServices_InvalidPort(t *testing.T) {
 			Ports: []string{"not-a-port", "8080"},
 		},
 	}
-	result := convertServices(services)
+	result, err := convertServices(services, testEvaluator(nil))
+	require.NoError(t, err)
 	require.Len(t, result, 1)
 	// Only valid port should be included.
 	assert.Len(t, result[0].Ports, 1)
 	assert.Equal(t, int32(8080), result[0].Ports[0])
+}
+
+// testEvaluator is the controller's evaluator over ctx (nil: empty).
+func testEvaluator(ctx *types.EvalContext) *expressions.Evaluator {
+	if ctx == nil {
+		ctx = &types.EvalContext{}
+	}
+	return expressions.NewEvaluator(ctx.BuildEvalEnv())
+}
+
+// Services' image, env, ports and cmd are interpolated; every env value
+// computed from an expression moves to SecretEnv, literal ones stay in Env
+// (#26).
+func TestConvertServices_Interpolates(t *testing.T) {
+	eval := testEvaluator(&types.EvalContext{
+		Matrix:  map[string]any{"pg": "16", "port": 5432},
+		Inputs:  map[string]any{"mode": "fast"},
+		Secrets: map[string]string{"DB_PASS": "hunter2"},
+	})
+	services := map[string]*model.ContainerSpec{
+		"db": {
+			Image: "postgres:${{ matrix.pg }}",
+			Env: map[string]string{
+				"POSTGRES_PASSWORD": "${{ secrets.DB_PASS }}",
+				"MODE":              "m-${{ inputs.mode }}",
+				"PLAIN":             "plain",
+			},
+			Ports: []string{"${{ matrix.port }}"},
+			Cmd:   []string{"postgres", "-c", "x=${{ inputs.mode }}"},
+		},
+	}
+	result, err := convertServices(services, eval)
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	svc := result[0]
+	assert.Equal(t, "postgres:16", svc.Image)
+	assert.Equal(t, map[string]string{"PLAIN": "plain"}, svc.Env)
+	assert.Equal(t, map[string]string{"POSTGRES_PASSWORD": "hunter2", "MODE": "m-fast"}, svc.SecretEnv)
+	assert.Equal(t, []int32{5432}, svc.Ports)
+	assert.Equal(t, []string{"postgres", "-c", "x=fast"}, svc.Cmd)
+	// The workflow's spec is left as it was.
+	assert.Equal(t, "postgres:${{ matrix.pg }}", services["db"].Image)
+}
+
+// An interpolated moby/buildkit image still gets the BuildKit defaults.
+func TestConvertServices_InterpolatedBuildKitImage(t *testing.T) {
+	eval := testEvaluator(&types.EvalContext{Matrix: map[string]any{"bk": "rootless"}})
+	result, err := convertServices(map[string]*model.ContainerSpec{
+		"bk": {Image: "moby/buildkit:${{ matrix.bk }}", Ports: []string{"1234"}},
+	}, eval)
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	assert.Equal(t, "moby/buildkit:rootless", result[0].Image)
+	assert.NotNil(t, result[0].SecurityContext)
+}
+
+func TestConvertServices_ExpressionError(t *testing.T) {
+	_, err := convertServices(map[string]*model.ContainerSpec{
+		"db": {Image: "postgres", Env: map[string]string{"X": "${{ fromJSON('nope') }}"}},
+	}, testEvaluator(nil))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "services.db.env.X")
+}
+
+// A secret can't be delivered to image, ports or cmd other than as a
+// literal in the pod spec, so referencing one there fails the job.
+func TestConvertServices_SecretOutsideEnvRefused(t *testing.T) {
+	eval := testEvaluator(&types.EvalContext{Secrets: map[string]string{"S": "x"}})
+	for field, spec := range map[string]*model.ContainerSpec{
+		"image": {Image: "reg/${{ secrets.S }}"},
+		"ports": {Image: "a", Ports: []string{"${{ secrets['S'] }}"}},
+		"cmd":   {Image: "a", Cmd: []string{"run", "${{ toJSON(secrets) }}"}},
+	} {
+		_, err := convertServices(map[string]*model.ContainerSpec{"db": spec}, eval)
+		require.Error(t, err, field)
+		assert.Contains(t, err.Error(), "services.db."+field, field)
+		assert.Contains(t, err.Error(), "secrets", field)
+	}
+}
+
+func TestReferencesSecrets(t *testing.T) {
+	assert.True(t, referencesSecrets("a-${{ secrets.X }}"))
+	assert.True(t, referencesSecrets("${{ toJSON(SECRETS) }}"))
+	assert.False(t, referencesSecrets("org/secrets-tool:${{ matrix.v }}"))
+	assert.False(t, referencesSecrets("${{ matrix.secretsauce }}"))
+}
+
+func TestInterpolateJobContainer(t *testing.T) {
+	eval := testEvaluator(&types.EvalContext{Matrix: map[string]any{"deb": "trixie-slim"}})
+	got, err := interpolateJobContainer(&model.ContainerSpec{Image: "debian:${{ matrix.deb }}"}, eval)
+	require.NoError(t, err)
+	assert.Equal(t, "debian:trixie-slim", got.Image)
+
+	got, err = interpolateJobContainer(nil, eval)
+	require.NoError(t, err)
+	assert.Nil(t, got)
+
+	_, err = interpolateJobContainer(&model.ContainerSpec{Image: "debian:${{ fromJSON('x') }}"}, eval)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "container.image")
+
+	_, err = interpolateJobContainer(&model.ContainerSpec{Image: "${{ secrets.REG }}/debian"}, eval)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "secrets")
 }
 
 // --- buildArtifactEnv ---
@@ -1156,7 +1262,8 @@ func TestConvertServices_BuildKitAutoDetect(t *testing.T) {
 		},
 	}
 
-	result := convertServices(services)
+	result, err := convertServices(services, testEvaluator(nil))
+	require.NoError(t, err)
 	require.Len(t, result, 1)
 	svc := result[0]
 
@@ -1191,7 +1298,8 @@ func TestConvertServices_BuildKitNoDoubleInject(t *testing.T) {
 		},
 	}
 
-	result := convertServices(services)
+	result, err := convertServices(services, testEvaluator(nil))
+	require.NoError(t, err)
 	require.Len(t, result, 1)
 
 	// The Cmd is set by the user (override entrypoint); Args should
