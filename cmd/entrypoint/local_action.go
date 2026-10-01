@@ -43,7 +43,7 @@ func runLocalActionStep(ctx context.Context, step StepDef, env map[string]string
 		if asExit(err, &exit) {
 			return exit.code
 		}
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr(), "error: %v\n", err)
 		return 1
 	}
 	return 0
@@ -188,7 +188,7 @@ func (la *localAction) runNode(ctx context.Context, uses, dir, stage string, act
 			return fmt.Errorf("local action %s: post-if: %w", uses, err)
 		}
 		if !ok {
-			fmt.Fprintf(os.Stderr, "Post %s skipped (post-if: %s)\n", uses, postIf)
+			fmt.Fprintf(stderr(), "Post %s skipped (post-if: %s)\n", uses, postIf)
 			return nil
 		}
 		script = action.Runs.Post
@@ -196,7 +196,7 @@ func (la *localAction) runNode(ctx context.Context, uses, dir, stage string, act
 		if action.Runs.Pre != "" {
 			// As on GitHub: a local action is not on disk until the job
 			// has checked it out, which is after pre steps run.
-			fmt.Fprintf(os.Stderr, "warning: local action %s has a pre: script; pre scripts of local actions are not run\n", uses)
+			fmt.Fprintf(stderr(), "warning: local action %s has a pre: script; pre scripts of local actions are not run\n", uses)
 		}
 		if action.Runs.Post != "" && (depth > 0 || !la.postScheduled) {
 			return fmt.Errorf("local action %s has a post: script, which drawbar runs only for a local action used directly by a workflow step", uses)
@@ -245,7 +245,7 @@ func (la *localAction) runComposite(ctx context.Context, uses, dir string, actio
 			return fmt.Errorf("local action %s, step %s: %w", uses, name, err)
 		}
 		if !ok {
-			fmt.Fprintf(os.Stderr, "%s: step %s skipped\n", uses, name)
+			fmt.Fprintf(stderr(), "%s: step %s skipped\n", uses, name)
 			continue
 		}
 
@@ -276,7 +276,7 @@ func (la *localAction) runComposite(ctx context.Context, uses, dir string, actio
 			}
 			if err := checkWorkDir(workDir); err != nil {
 				// Fails the part like a failing script would.
-				fmt.Fprintf(os.Stderr, "error: local action %s, step %s: %v\n", uses, name, err)
+				fmt.Fprintf(stderr(), "error: local action %s, step %s: %v\n", uses, name, err)
 				runErr = exitError{1}
 			} else if code := executeStep(ctx, StepDef{
 				Command: ev.Interpolate(s.Run),

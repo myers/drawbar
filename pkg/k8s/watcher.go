@@ -227,6 +227,10 @@ func streamStateFileWith(ctx context.Context, streamer LogStreamer, namespace, p
 // streamLogs follows container logs and routes each line to the reporter.
 // If cmdProc is non-nil, workflow commands (::add-mask::, ::debug::, etc.) are
 // parsed and handled before the line is sent to the reporter.
+//
+// A line the entrypoint tagged (types.FormatLogLine) goes to the step it
+// names, with the time it was produced (#24). An untagged line goes to the
+// step running by the state events seen so far, stamped now.
 func streamLogs(ctx context.Context, streamer LogStreamer, namespace, podName, container string, rep *reporter.Reporter, cmdProc *reporter.CommandProcessor) error {
 	stream, err := streamer.StreamLogs(ctx, namespace, podName, container)
 	if err != nil {
@@ -238,14 +242,7 @@ func streamLogs(ctx context.Context, streamer LogStreamer, namespace, podName, c
 	for {
 		line, err := reader.ReadString('\n')
 		if line != "" {
-			line = strings.TrimRight(line, "\n\r")
-			if cmdProc != nil {
-				if processed := cmdProc.ProcessLine(line); processed != nil {
-					rep.AddLog(*processed)
-				}
-			} else {
-				rep.AddLog(line)
-			}
+			routeLogLine(strings.TrimRight(line, "\n\r"), rep, cmdProc)
 		}
 		if err != nil {
 			if err == io.EOF {
@@ -256,6 +253,26 @@ func streamLogs(ctx context.Context, streamer LogStreamer, namespace, podName, c
 	}
 }
 
+// routeLogLine hands one line of the runner's log to the reporter.
+func routeLogLine(line string, rep *reporter.Reporter, cmdProc *reporter.CommandProcessor) {
+	at, step, content, tagged := types.ParseLogLine(line)
+	if !tagged {
+		content = line
+	}
+	if cmdProc != nil {
+		processed := cmdProc.ProcessLine(content)
+		if processed == nil {
+			return
+		}
+		content = *processed
+	}
+	if tagged {
+		rep.AddStepLog(step, at, content)
+	} else {
+		rep.AddLog(content)
+	}
+}
+
 // routeStateEvent dispatches a state event to the reporter, against the
 // forge step the event names (its manifest index when it names none).
 func routeStateEvent(event types.StateEvent, rep *reporter.Reporter) {
@@ -263,23 +280,28 @@ func routeStateEvent(event types.StateEvent, rep *reporter.Reporter) {
 	if event.Report != nil {
 		stepIdx = *event.Report
 	}
-	finish := rep.FinishStep
+	// The entrypoint's time, not ours: we may read the event long after.
+	at, err := time.Parse(time.RFC3339Nano, event.Time)
+	if err != nil {
+		at = time.Now()
+	}
+	finish := rep.FinishStepAt
 	if event.Partial {
-		finish = rep.FinishStepPart
+		finish = rep.FinishStepPartAt
 	}
 	switch event.Event {
 	case "start":
-		rep.StartStep(stepIdx)
+		rep.StartStepAt(stepIdx, at)
 		slog.Info("step started", "step", event.Step, "report", stepIdx, "name", event.Name)
 	case "end":
 		result := runnerv1.Result_RESULT_SUCCESS
 		if event.ExitCode != 0 {
 			result = runnerv1.Result_RESULT_FAILURE
 		}
-		finish(stepIdx, result)
+		finish(stepIdx, result, at)
 		slog.Info("step completed", "step", event.Step, "report", stepIdx, "name", event.Name, "exit_code", event.ExitCode)
 	case "skip":
-		finish(stepIdx, runnerv1.Result_RESULT_SKIPPED)
+		finish(stepIdx, runnerv1.Result_RESULT_SKIPPED, at)
 		slog.Info("step skipped (condition false)", "step", event.Step, "report", stepIdx, "name", event.Name)
 	}
 }

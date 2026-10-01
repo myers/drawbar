@@ -660,3 +660,97 @@ func TestReporter_SkippedStepGetsStartTime(t *testing.T) {
 	require.NotNil(t, step.StartedAt)
 	assert.Equal(t, step.StoppedAt.AsTime(), step.StartedAt.AsTime())
 }
+
+// Rows the entrypoint tagged go to the step they name, with the time they
+// were produced, however late the controller reads them and whether or not
+// the step's state event has arrived yet (#24).
+func TestReporter_AddStepLog_RoutesByTag(t *testing.T) {
+	mc := newMockClient()
+	rep := New(mc, 1, 3, time.Hour)
+	t0 := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
+	at := func(ms int) time.Time { return t0.Add(time.Duration(ms) * time.Millisecond) }
+
+	rep.AddLog("Action x resolved") // the controller's own, before any step
+	rep.AddStepLog(0, at(10), "s0 a")
+	rep.AddStepLog(0, at(20), "s0 b")
+	rep.AddStepLog(-1, at(25), "between")
+	rep.AddStepLog(1, at(30), "s1 a")
+	rep.AddStepLog(2, at(40), "s2 a")
+	rep.AddStepLog(2, at(50), "s2 b")
+	rep.AddStepLog(-1, at(60), "post")
+	// The state stream is behind: only now do the steps start and end.
+	rep.StartStepAt(0, at(5))
+	rep.FinishStepAt(0, runnerv1.Result_RESULT_SUCCESS, at(21))
+	rep.StartStepAt(1, at(22))
+
+	require.NoError(t, rep.Flush(context.Background()))
+
+	rows := mc.getLogCalls()[0].Rows
+	require.Len(t, rows, 8)
+	assert.Equal(t, at(10), rows[1].Time.AsTime())
+	assert.Equal(t, at(50), rows[6].Time.AsTime())
+
+	steps := mc.getTaskCalls()[0].State.Steps
+	span := func(i int) [2]int64 { return [2]int64{steps[i].LogIndex, steps[i].LogLength} }
+	assert.Equal(t, [2]int64{1, 2}, span(0))
+	assert.Equal(t, [2]int64{4, 1}, span(1))
+	assert.Equal(t, [2]int64{5, 2}, span(2))
+	assert.Equal(t, at(5), steps[0].StartedAt.AsTime())
+	assert.Equal(t, at(21), steps[0].StoppedAt.AsTime())
+	assert.Equal(t, at(22), steps[1].StartedAt.AsTime())
+}
+
+// A step's range runs from its first row to its last: a row of another step
+// in between (a background process's) doesn't cut it short.
+func TestReporter_AddStepLog_RangeSpansInterleavedRows(t *testing.T) {
+	mc := newMockClient()
+	rep := New(mc, 1, 2, time.Hour)
+	now := time.Now()
+
+	rep.AddStepLog(0, now, "a")
+	rep.AddStepLog(-1, now, "x")
+	rep.AddStepLog(0, now, "b")
+	require.NoError(t, rep.Flush(context.Background()))
+
+	steps := mc.getTaskCalls()[0].State.Steps
+	assert.Equal(t, int64(0), steps[0].LogIndex)
+	assert.Equal(t, int64(3), steps[0].LogLength)
+}
+
+// Step ranges sent to the forge cover only rows it has acknowledged.
+func TestReporter_StepRangesCoverOnlyAckedRows(t *testing.T) {
+	mc := newMockClient()
+	mc.ackFunc = func(req *runnerv1.UpdateLogRequest) int64 { return req.Index + 1 }
+	rep := New(mc, 1, 2, time.Hour)
+	now := time.Now()
+
+	rep.AddStepLog(0, now, "a")
+	rep.AddStepLog(0, now, "b")
+	rep.AddStepLog(1, now, "c")
+	require.NoError(t, rep.Flush(context.Background()))
+
+	steps := mc.getTaskCalls()[0].State.Steps
+	assert.Equal(t, int64(0), steps[0].LogIndex)
+	assert.Equal(t, int64(1), steps[0].LogLength)
+	assert.Equal(t, int64(0), steps[1].LogLength)
+
+	mc.ackFunc = func(req *runnerv1.UpdateLogRequest) int64 { return req.Index + int64(len(req.Rows)) }
+	require.NoError(t, rep.Flush(context.Background()))
+	calls := mc.getTaskCalls()
+	steps = calls[len(calls)-1].State.Steps
+	assert.Equal(t, [2]int64{0, 2}, [2]int64{steps[0].LogIndex, steps[0].LogLength})
+	assert.Equal(t, [2]int64{2, 1}, [2]int64{steps[1].LogIndex, steps[1].LogLength})
+}
+
+// A skipped step reported with the entrypoint's time starts and stops then.
+func TestReporter_FinishStepAt_SkippedUsesEventTime(t *testing.T) {
+	mc := newMockClient()
+	rep := New(mc, 1, 1, time.Hour)
+	at := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
+
+	rep.FinishStepAt(0, runnerv1.Result_RESULT_SKIPPED, at)
+	require.NoError(t, rep.Flush(context.Background()))
+	step := mc.getTaskCalls()[0].State.Steps[0]
+	assert.Equal(t, at, step.StartedAt.AsTime())
+	assert.Equal(t, at, step.StoppedAt.AsTime())
+}

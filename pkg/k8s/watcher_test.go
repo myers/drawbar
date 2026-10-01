@@ -965,3 +965,100 @@ func TestWaitForContainerTerminated_PodPhaseSucceeded(t *testing.T) {
 		200*time.Millisecond, 10*time.Millisecond)
 	assert.NoError(t, err)
 }
+
+// A short job's log is read in one burst, and here the whole runner log
+// arrives before any state event. The entrypoint's tags still put each line
+// under its step with the time it was produced, and each step's range holds
+// only rows from between its start and end (#24).
+func TestStreamLogs_TaggedLinesAgreeWithStepTimes(t *testing.T) {
+	t0 := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
+	at := func(ms int) time.Time { return t0.Add(time.Duration(ms) * time.Millisecond) }
+	stamp := func(ms int) string { return at(ms).Format(time.RFC3339Nano) }
+	idx := func(i int) *int { return &i }
+
+	var log strings.Builder
+	for _, l := range []struct {
+		ms   int
+		step int
+		text string
+	}{
+		{5, -1, "pre output"},
+		{110, 0, "s0 first"},
+		{2110, 0, "s0 second"},
+		{2130, 1, "s1 first"},
+		{4130, 1, "s1 second"},
+		{4150, 1, "s1 part two"},
+		{4160, 1, "::add-mask::hunter2hunter2"},
+		{4170, 1, "leaked hunter2hunter2"},
+		{6200, -1, "post output"},
+	} {
+		log.WriteString(types.FormatLogLine(at(l.ms), l.step, l.text) + "\n")
+	}
+	events := []types.StateEvent{
+		{Event: "start", Step: 0, Report: idx(-1), Time: stamp(1)},
+		{Event: "end", Step: 0, Report: idx(-1), Time: stamp(6)},
+		{Event: "start", Step: 1, Report: idx(0), Time: stamp(100)},
+		{Event: "end", Step: 1, Report: idx(0), Time: stamp(2120)},
+		{Event: "start", Step: 2, Report: idx(1), Partial: true, Time: stamp(2125)},
+		{Event: "end", Step: 2, Report: idx(1), Partial: true, Time: stamp(4140)},
+		{Event: "start", Step: 3, Report: idx(1), Time: stamp(4145)},
+		{Event: "end", Step: 3, Report: idx(1), Time: stamp(4180)},
+		{Event: "start", Step: 4, Report: idx(-1), Time: stamp(6190)},
+		{Event: "end", Step: 4, Report: idx(-1), Time: stamp(6210)},
+	}
+
+	mc := &trackingClient{}
+	rep := reporter.New(mc, 1, 2, time.Hour)
+	require.NoError(t, streamLogs(context.Background(), &mockLogStreamer{content: log.String()},
+		"ns", "pod", "runner", rep, reporter.NewCommandProcessor(rep, false)))
+	for _, ev := range events {
+		routeStateEvent(ev, rep)
+	}
+	require.NoError(t, rep.Flush(context.Background()))
+
+	mc.mu.Lock()
+	var rows []*runnerv1.LogRow
+	for _, c := range mc.logCalls {
+		rows = append(rows, c.Rows...)
+	}
+	steps := mc.taskCalls[len(mc.taskCalls)-1].State.Steps
+	mc.mu.Unlock()
+
+	contents := make([]string, len(rows))
+	for i, r := range rows {
+		contents[i] = r.Content
+	}
+	require.Equal(t, []string{"pre output", "s0 first", "s0 second", "s1 first", "s1 second",
+		"s1 part two", "leaked ***", "post output"}, contents, "add-mask applied, command dropped")
+	assert.Equal(t, at(110), rows[1].Time.AsTime(), "rows carry the entrypoint's time")
+
+	want := map[int][]string{0: {"s0 first", "s0 second"}, 1: {"s1 first", "s1 second", "s1 part two", "leaked ***"}}
+	for i, step := range steps {
+		got := contents[step.LogIndex : step.LogIndex+step.LogLength]
+		assert.Equal(t, want[i], got, "step %d", i)
+		for _, r := range rows[step.LogIndex : step.LogIndex+step.LogLength] {
+			tm := r.Time.AsTime()
+			assert.False(t, tm.Before(step.StartedAt.AsTime()) || tm.After(step.StoppedAt.AsTime()),
+				"step %d row %q at %s outside [%s, %s]", i, r.Content, tm, step.StartedAt.AsTime(), step.StoppedAt.AsTime())
+		}
+	}
+	assert.Equal(t, at(100), steps[0].StartedAt.AsTime())
+	assert.Equal(t, at(4180), steps[1].StoppedAt.AsTime())
+}
+
+// Lines without a tag (an entrypoint crash, an old entrypoint) still go to
+// the step the state events say is running.
+func TestStreamLogs_UntaggedLineFollowsState(t *testing.T) {
+	mc := &trackingClient{}
+	rep := reporter.New(mc, 1, 2, time.Hour)
+	rep.StartStep(1)
+	require.NoError(t, streamLogs(context.Background(), &mockLogStreamer{content: "panic: boom\n"},
+		"ns", "pod", "runner", rep, nil))
+	require.NoError(t, rep.Flush(context.Background()))
+
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	steps := mc.taskCalls[0].State.Steps
+	assert.Equal(t, int64(1), steps[1].LogLength)
+	assert.Equal(t, "panic: boom", mc.logCalls[0].Rows[0].Content)
+}

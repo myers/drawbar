@@ -28,7 +28,10 @@ Three top-level pieces:
   `defaults.run`, job over workflow; an action's parts keep their own, #23),
   and writes a
   `/shim/state.jsonl` lifecycle stream the controller parses out-of-band
-  (so steps can't fake their state via stdout).
+  (so steps can't fake their state via stdout). It relays each step's
+  output and tags every line with the time it was produced and its forge
+  step (`types.FormatLogLine`); the controller places lines by the tag, not
+  by when it reads them (#24).
 - **Cache server** (`cmd/cache/`, `pkg/cache/`) — HTTP server on `:9300`
   implementing the GitHub Actions artifact-cache protocol. Backed by SQLite
   (WAL) + filesystem on a PVC. Used by `actions/cache@v4`,

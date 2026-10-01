@@ -123,7 +123,9 @@ func (r *Reporter) Mask(s string) string {
 	return r.masker.mask(s)
 }
 
-// AddLog appends a log row and associates it with the current step.
+// AddLog appends a log row, stamped now, to the step running according to
+// the state events seen so far. It is for the controller's own messages and
+// for lines the entrypoint didn't tag; tagged lines go through AddStepLog.
 func (r *Reporter) AddLog(content string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -131,29 +133,47 @@ func (r *Reporter) AddLog(content string) {
 }
 
 func (r *Reporter) addLogLocked(content string) {
-	// Mask secret values.
-	content = r.masker.mask(content)
-
-	row := &runnerv1.LogRow{
-		Time:    timestamppb.Now(),
-		Content: content,
-	}
-	r.logRows = append(r.logRows, row)
-
-	// Track log range for the current step.
-	if r.currentStep >= 0 && r.currentStep < len(r.state.Steps) {
-		step := r.state.Steps[r.currentStep]
-		if step.LogLength == 0 {
-			step.LogIndex = int64(r.logOffset + len(r.logRows) - 1)
-		}
-		step.LogLength++
-	}
+	r.addRowLocked(r.currentStep, time.Now(), content)
 }
 
-// StartStep marks a step as running. A step run as several parts starts
-// with its first. An index outside the step list (-1 for an action's pre and
-// post specs) routes the logs that follow to the job instead of a step.
+// AddStepLog appends a log row the entrypoint tagged with the step it belongs
+// to and the time it was produced (#24). An index outside the step list (-1
+// for an action's pre and post output) gives the row to the job.
+func (r *Reporter) AddStepLog(stepIdx int, at time.Time, content string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.addRowLocked(stepIdx, at, content)
+}
+
+// addRowLocked masks content and appends it as a row of stepIdx. A step's
+// range runs from its first row to its last.
+func (r *Reporter) addRowLocked(stepIdx int, at time.Time, content string) {
+	r.logRows = append(r.logRows, &runnerv1.LogRow{
+		Time:    timestamppb.New(at),
+		Content: r.masker.mask(content),
+	})
+
+	if stepIdx < 0 || stepIdx >= len(r.state.Steps) {
+		return
+	}
+	idx := int64(r.logOffset + len(r.logRows) - 1)
+	step := r.state.Steps[stepIdx]
+	if step.LogLength == 0 {
+		step.LogIndex = idx
+	}
+	step.LogLength = idx - step.LogIndex + 1
+}
+
+// StartStep marks a step as running now; see StartStepAt.
 func (r *Reporter) StartStep(stepIdx int) {
+	r.StartStepAt(stepIdx, time.Now())
+}
+
+// StartStepAt marks a step as running since at. A step run as several parts
+// starts with its first. An index outside the step list (-1 for an action's
+// pre and post specs) routes the untagged logs that follow to the job instead
+// of a step.
+func (r *Reporter) StartStepAt(stepIdx int, at time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -167,27 +187,38 @@ func (r *Reporter) StartStep(stepIdx int) {
 	if step.StartedAt != nil {
 		return
 	}
-	step.StartedAt = timestamppb.Now()
+	step.StartedAt = timestamppb.New(at)
 
 	if r.state.StartedAt == nil {
-		r.state.StartedAt = timestamppb.Now()
+		r.state.StartedAt = timestamppb.New(at)
 	}
 }
 
-// FinishStep finishes a step with the result of its last part, merged with
-// any earlier parts.
+// FinishStep finishes a step now; see FinishStepAt.
 func (r *Reporter) FinishStep(stepIdx int, result runnerv1.Result) {
-	r.finishStep(stepIdx, result, true)
+	r.finishStep(stepIdx, result, true, time.Now())
 }
 
-// FinishStepPart records the result of a part of a step that isn't its last.
-// The step stays running unless the part failed: a failure is final, and the
-// entrypoint may stop before the step's last part reports.
+// FinishStepAt finishes a step at at with the result of its last part, merged
+// with any earlier parts.
+func (r *Reporter) FinishStepAt(stepIdx int, result runnerv1.Result, at time.Time) {
+	r.finishStep(stepIdx, result, true, at)
+}
+
+// FinishStepPart records the result of a part of a step that isn't its last;
+// see FinishStepPartAt.
 func (r *Reporter) FinishStepPart(stepIdx int, result runnerv1.Result) {
-	r.finishStep(stepIdx, result, false)
+	r.finishStep(stepIdx, result, false, time.Now())
 }
 
-func (r *Reporter) finishStep(stepIdx int, result runnerv1.Result, last bool) {
+// FinishStepPartAt records, at at, the result of a part of a step that isn't
+// its last. The step stays running unless the part failed: a failure is
+// final, and the entrypoint may stop before the step's last part reports.
+func (r *Reporter) FinishStepPartAt(stepIdx int, result runnerv1.Result, at time.Time) {
+	r.finishStep(stepIdx, result, false, at)
+}
+
+func (r *Reporter) finishStep(stepIdx int, result runnerv1.Result, last bool, at time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -203,7 +234,7 @@ func (r *Reporter) finishStep(stepIdx int, result runnerv1.Result, last bool) {
 
 	step := r.state.Steps[stepIdx]
 	step.Result = result
-	step.StoppedAt = timestamppb.Now()
+	step.StoppedAt = timestamppb.New(at)
 	// A skipped step never started; without a start time the forge
 	// measures its duration from the zero time.
 	if step.StartedAt == nil {
@@ -292,6 +323,11 @@ func (r *Reporter) flushState(ctx context.Context, final bool) error {
 	steps := make([]*runnerv1.StepState, len(r.state.Steps))
 	for i, s := range r.state.Steps {
 		steps[i] = proto.Clone(s).(*runnerv1.StepState)
+		// Name only rows the forge has acknowledged: a row added since
+		// the last UpdateLog isn't there yet.
+		if end := steps[i].LogIndex + steps[i].LogLength; end > int64(r.logOffset) {
+			steps[i].LogLength = max(0, int64(r.logOffset)-steps[i].LogIndex)
+		}
 	}
 	state := &runnerv1.TaskState{
 		Id:        r.state.Id,

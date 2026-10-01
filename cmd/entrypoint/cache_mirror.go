@@ -66,7 +66,7 @@ func mirrorCachePaths(workspace, cache string, paths []string) error {
 			if errors.Is(err, errHomeRequired) {
 				return err
 			}
-			fmt.Fprintf(os.Stderr, "cache mirror %q: %v\n", p, err)
+			fmt.Fprintf(stderr(), "cache mirror %q: %v\n", p, err)
 		}
 	}
 	return nil

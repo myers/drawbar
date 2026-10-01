@@ -80,14 +80,18 @@ func usage() {
 func runEntrypoint(manifestPath, workDir string) bool {
 	manifest, err := loadManifest(manifestPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr(), "error: %v\n", err)
 		return false
 	}
+
+	// Everything from here on reaches the controller as tagged lines.
+	jobLog = newStepLog(os.Stderr)
+	defer func() { jobLog = nil }()
 
 	stateFile, err := os.OpenFile(filepath.Join(workDir, "state.jsonl"),
 		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error opening state file: %v\n", err)
+		fmt.Fprintf(stderr(), "error opening state file: %v\n", err)
 		return false
 	}
 	defer stateFile.Close()
@@ -96,7 +100,7 @@ func runEntrypoint(manifestPath, workDir string) bool {
 	// each step runs (#21).
 	exprs, err := newExprState(manifest.Context, manifest.Frames)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(stderr(), "error: %v\n", err)
 		return false
 	}
 	// The job's env:, evaluated, replaces its raw values in the base env
@@ -145,7 +149,7 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		// idempotently and merges any fresh contents into the cache.
 		if len(manifest.CachePaths) > 0 {
 			if err := mirrorCachePaths(workspaceRoot, cacheMirrorRoot, manifest.CachePaths); err != nil {
-				fmt.Fprintf(os.Stderr, "cache mirror fatal: %v\n", err)
+				fmt.Fprintf(stderr(), "cache mirror fatal: %v\n", err)
 				os.Exit(1)
 			}
 		}
@@ -165,12 +169,12 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		if step.If != "" {
 			shouldRun, err := exprs.condition(step.If, jobEnv)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "warning: failed to evaluate if condition for step %d (%s): %v\n", i, step.Name, err)
+				fmt.Fprintf(stderr(), "warning: failed to evaluate if condition for step %d (%s): %v\n", i, step.Name, err)
 				shouldRun = false
 			}
 			if !shouldRun {
 				writeState(stateFile, stepEvent("skip", i, step, 0))
-				fmt.Fprintf(os.Stderr, "Step %d (%s) skipped (condition: %s)\n", i, step.Name, step.If)
+				fmt.Fprintf(stderr(), "Step %d (%s) skipped (condition: %s)\n", i, step.Name, step.If)
 				continue
 			}
 		}
@@ -182,14 +186,16 @@ func runEntrypoint(manifestPath, workDir string) bool {
 			continue
 		}
 
-		// Write step start event.
+		// Write step start event; the step's lines are tagged with it from
+		// here on.
 		writeState(stateFile, stepEvent("start", i, step, 0))
+		jobLog.setStep(reportIndex(i, step))
 
 		// Evaluate the step's expressions. One that doesn't evaluate fails
 		// the step; a composite part whose own if: is false does nothing.
 		in, exprErr := exprs.prepare(step, jobEnv)
 		if exprErr == nil && in.partSkip {
-			fmt.Fprintf(os.Stderr, "Step %d (%s) skipped (condition: %s)\n", i, step.Name, in.skipIf)
+			fmt.Fprintf(stderr(), "Step %d (%s) skipped (condition: %s)\n", i, step.Name, in.skipIf)
 			stepResults[step.ID] = StepResult{Outputs: map[string]string{}}
 			writeState(stateFile, stepEvent("end", i, step, 0))
 			continue
@@ -205,7 +211,7 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		// Create empty files so steps can append.
 		for _, f := range []string{outputFile, envFile, pathFile, stateStepFile, summaryFile} {
 			if err := os.WriteFile(f, nil, 0o644); err != nil {
-				fmt.Fprintf(os.Stderr, "error creating step file %s: %v\n", f, err)
+				fmt.Fprintf(stderr(), "error creating step file %s: %v\n", f, err)
 				return false
 			}
 		}
@@ -243,11 +249,11 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		run.Command, run.With = in.command, in.with
 		switch {
 		case exprErr != nil:
-			fmt.Fprintf(os.Stderr, "error: step %d (%s): evaluating expressions: %v\n", i, step.Name, exprErr)
+			fmt.Fprintf(stderr(), "error: step %d (%s): evaluating expressions: %v\n", i, step.Name, exprErr)
 			exitCode = 1
 		case in.workDir != "" && step.LocalAction == "":
 			if err := checkWorkDir(in.workDir); err != nil {
-				fmt.Fprintf(os.Stderr, "error: step %d (%s): %v\n", i, step.Name, err)
+				fmt.Fprintf(stderr(), "error: step %d (%s): %v\n", i, step.Name, err)
 				exitCode = 1
 				break
 			}
@@ -294,7 +300,7 @@ func runEntrypoint(manifestPath, workDir string) bool {
 
 		// Record the result for later steps' steps.* and failure().
 		if err := exprs.record(step, exitCode, outputs, mergeMaps(exprs.jobEnv, accumulatedEnv)); err != nil {
-			fmt.Fprintf(os.Stderr, "error: step %d (%s): %v\n", i, step.Name, err)
+			fmt.Fprintf(stderr(), "error: step %d (%s): %v\n", i, step.Name, err)
 			if exitCode == 0 {
 				exitCode = 1
 				stepResults[step.ID] = StepResult{ExitCode: exitCode, Outputs: outputs}
@@ -305,32 +311,34 @@ func runEntrypoint(manifestPath, workDir string) bool {
 			exprs.setJobStatus("failure")
 		}
 
-		// Write step end event.
-		writeState(stateFile, stepEvent("end", i, step, exitCode))
-
+		// Say why the step failed, then end it: the message is the step's.
 		if exitCode != 0 {
 			if step.ContinueOnError {
-				fmt.Fprintf(os.Stderr, "Step %d (%s) failed with exit code %d (continue-on-error)\n", i, step.Name, exitCode)
+				fmt.Fprintf(stderr(), "Step %d (%s) failed with exit code %d (continue-on-error)\n", i, step.Name, exitCode)
 			} else {
-				fmt.Fprintf(os.Stderr, "Step %d (%s) failed with exit code %d\n", i, step.Name, exitCode)
-				hadFailure = true
-				overallSuccess = false
-				if !hasRuntimeConditions {
-					// No runtime conditions — break immediately (old behavior).
-					break
-				}
-				// Continue to let subsequent steps with if: conditions evaluate.
+				fmt.Fprintf(stderr(), "Step %d (%s) failed with exit code %d\n", i, step.Name, exitCode)
 			}
+		}
+		writeState(stateFile, stepEvent("end", i, step, exitCode))
+
+		if exitCode != 0 && !step.ContinueOnError {
+			hadFailure = true
+			overallSuccess = false
+			if !hasRuntimeConditions {
+				// No runtime conditions — break immediately (old behavior).
+				break
+			}
+			// Continue to let subsequent steps with if: conditions evaluate.
 		}
 	}
 
 	// Write final results.
 	resultsData, err := json.MarshalIndent(stepResults, "", "  ")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error marshaling results: %v\n", err)
+		fmt.Fprintf(stderr(), "error marshaling results: %v\n", err)
 	} else {
 		if err := os.WriteFile(filepath.Join(workDir, "results.json"), resultsData, 0o644); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: failed to write results.json: %v\n", err)
+			fmt.Fprintf(stderr(), "warning: failed to write results.json: %v\n", err)
 		}
 	}
 
@@ -345,10 +353,18 @@ func stepEvent(kind string, i int, step StepDef, exitCode int) StateEvent {
 		Step:     i,
 		Name:     step.Name,
 		ExitCode: exitCode,
-		Time:     time.Now().UTC().Format(time.RFC3339),
+		Time:     time.Now().UTC().Format(time.RFC3339Nano),
 		Report:   step.Report,
 		Partial:  step.Partial,
 	}
+}
+
+// reportIndex is the forge step manifest step i reports against.
+func reportIndex(i int, step StepDef) int {
+	if step.Report != nil {
+		return *step.Report
+	}
+	return i
 }
 
 // leaderSkipped reports whether step belongs to a group whose first main
@@ -406,7 +422,7 @@ func executeStep(ctx context.Context, step StepDef, env map[string]string) int {
 		// Shell mode for run: steps.
 		argv, cleanup, err := shellCommand(step.Shell, step.Command, env["RUNNER_TEMP"])
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			fmt.Fprintf(stderr(), "error: %v\n", err)
 			return 1
 		}
 		defer cleanup()
@@ -424,19 +440,24 @@ func executeStep(ctx context.Context, step StepDef, env map[string]string) int {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 
-	// Connect stdout/stderr to our stdout/stderr (streamed to controller).
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := runCommand(cmd); err != nil {
+	// The step's output goes to the job's log, tagged (#24); outside a job
+	// (tests), straight to ours.
+	var err error
+	if jobLog != nil {
+		err = jobLog.run(cmd)
+	} else {
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		err = runCommand(cmd)
+	}
+	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			fmt.Fprintf(os.Stderr, "Step timed out after %.1f minutes\n", step.TimeoutMinutes)
+			fmt.Fprintf(stderr(), "Step timed out after %.1f minutes\n", step.TimeoutMinutes)
 			return 1
 		}
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			return exitErr.ExitCode()
 		}
-		fmt.Fprintf(os.Stderr, "exec error: %v\n", err)
+		fmt.Fprintf(stderr(), "exec error: %v\n", err)
 		return 1
 	}
 	return 0
@@ -445,7 +466,7 @@ func executeStep(ctx context.Context, step StepDef, env map[string]string) int {
 func writeState(f *os.File, event StateEvent) {
 	data, err := json.Marshal(event)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: failed to marshal state event: %v\n", err)
+		fmt.Fprintf(stderr(), "warning: failed to marshal state event: %v\n", err)
 		return
 	}
 	f.Write(data)
