@@ -22,6 +22,7 @@ import (
 	"time"
 
 	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
+	"connectrpc.com/connect"
 	"github.com/nektos/act/pkg/common"
 	"github.com/nektos/act/pkg/exprparser"
 
@@ -43,7 +44,9 @@ import (
 
 	"google.golang.org/protobuf/types/known/structpb"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -399,7 +402,7 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 	// in: after a move, jobs a previous controller left in the old one are
 	// orphans too.
 	for _, ns := range nss.all() {
-		cleanupOrphanedJobs(ctx, deps.k8sClient, ns)
+		cleanupOrphanedJobs(ctx, deps.k8sClient, ns, serverClient)
 	}
 
 	// Start health server. Liveness reflects poll-loop liveness so kubelet
@@ -463,12 +466,25 @@ func parseLabels(rawLabels []string) (labels.Labels, error) {
 	return parsed, nil
 }
 
+// taskProber asks the forge where a task stands: UpdateTask with an
+// unspecified result and no steps changes nothing on Gitea or Forgejo, and
+// the reply carries the task's result (unspecified while it runs).
+type taskProber interface {
+	UpdateTask(context.Context, *connect.Request[runnerv1.UpdateTaskRequest]) (*connect.Response[runnerv1.UpdateTaskResponse], error)
+}
+
 // cleanupOrphanedJobs sweeps Jobs left over from a previous controller
 // process that died mid-task (controller restart while a task was running).
-// Jobs are matched by managed-by label; each active orphan is deleted, along
-// with any snapshot-cache PVC tagged with the same drawbar.dev/task-id —
+// Jobs are matched by managed-by label; each unfinished orphan is deleted,
+// along with any snapshot-cache PVC tagged with the same drawbar.dev/task-id —
 // without the PVC sweep, every controller restart-during-task leaks one PVC.
-func cleanupOrphanedJobs(ctx context.Context, client kubernetes.Interface, namespace string) {
+// Unfinished means no Complete or Failed condition, whether or not a pod is
+// active: a pod blocked by quota or stuck before it starts holds its Job
+// open too. No controller watches an orphan any more, so it goes whatever
+// the forge says of its task; forge (optional) is asked only so the log
+// says whether the task was cancelled or done there, or is left running
+// until the forge's zombie-task cleanup (#30).
+func cleanupOrphanedJobs(ctx context.Context, client kubernetes.Interface, namespace string, forge taskProber) {
 	jobs, err := client.BatchV1().Jobs(namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: "app.kubernetes.io/managed-by=drawbar",
 	})
@@ -479,21 +495,51 @@ func cleanupOrphanedJobs(ctx context.Context, client kubernetes.Interface, names
 
 	propagation := metav1.DeletePropagationBackground
 	for _, job := range jobs.Items {
-		if job.Status.Active == 0 {
+		if jobFinished(&job) {
 			continue
 		}
-		slog.Info("cleaning up orphaned job", "job", job.Name)
+		taskID := job.Labels["drawbar.dev/task-id"]
+		slog.Info("cleaning up orphaned job", "job", job.Name, "namespace", namespace,
+			"task_id", taskID, "forge_result", probeTaskResult(ctx, forge, taskID))
 		if err := client.BatchV1().Jobs(namespace).Delete(ctx, job.Name, metav1.DeleteOptions{
 			PropagationPolicy: &propagation,
 		}); err != nil {
 			slog.Warn("failed to delete orphaned job", "job", job.Name, "error", err)
 		}
-		taskID := job.Labels["drawbar.dev/task-id"]
 		if taskID == "" {
 			continue
 		}
 		cleanupOrphanedCachePVCs(ctx, client, namespace, taskID)
 	}
+}
+
+// jobFinished reports whether a Job has reached a terminal condition.
+func jobFinished(job *batchv1.Job) bool {
+	for _, c := range job.Status.Conditions {
+		if (c.Type == batchv1.JobComplete || c.Type == batchv1.JobFailed) && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+// probeTaskResult returns the forge's result for a task ("RESULT_CANCELLED",
+// "RESULT_UNSPECIFIED" while it runs), or why it couldn't tell.
+func probeTaskResult(ctx context.Context, forge taskProber, taskID string) string {
+	if forge == nil || taskID == "" {
+		return "unknown"
+	}
+	id, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil {
+		return "unknown"
+	}
+	resp, err := forge.UpdateTask(ctx, connect.NewRequest(&runnerv1.UpdateTaskRequest{
+		State: &runnerv1.TaskState{Id: id},
+	}))
+	if err != nil {
+		return "unknown: " + err.Error()
+	}
+	return resp.Msg.GetState().GetResult().String()
 }
 
 // cleanupOrphanedCachePVCs deletes any PVC tagged with the given task-id.
@@ -947,6 +993,18 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			rep.AddSecret(v)
 		}
 		rep.RunDaemon(ctx)
+		// A run or job cancelled on the forge comes back in the reply to
+		// the reporter's next UpdateTask; it ends the watch, and the Job
+		// is deleted below (#30).
+		watchCtx, stopWatch := context.WithCancel(ctx)
+		defer stopWatch()
+		go func() {
+			select {
+			case <-rep.Cancelled():
+				stopWatch()
+			case <-watchCtx.Done():
+			}
+		}()
 		logResolvedActions(rep, actionsToClone)
 		// Whatever of container: and services: drawbar doesn't map is said
 		// in the job log, never dropped silently (#27).
@@ -1178,8 +1236,8 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		}
 		debugEnabled := task.GetSecrets()["ACTIONS_STEP_DEBUG"] == "true"
 		watchCfg.CommandProc = reporter.NewCommandProcessor(rep, debugEnabled)
-		result, err := k8s.WatchJob(ctx, cfg.K8sClient, ns, created.Name, rep, watchCfg)
-		if err != nil {
+		result, err := k8s.WatchJob(watchCtx, cfg.K8sClient, ns, created.Name, rep, watchCfg)
+		if err != nil && !cancelledOnForge(rep) {
 			// The error can carry a failing container's last log lines
 			// (formatPodFailure): mask it for the controller log too (#14).
 			slog.Error("job watch error", "task_id", task.GetId(), "error", rep.Mask(err.Error()))
@@ -1195,6 +1253,12 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		if ctx.Err() != nil {
 			runShutdownRecovery(cfg.K8sClient, snapMgr, ns, task.GetId(), created.Name, rep, snapshotPVCName)
 			slog.Info("task completed", "task_id", task.GetId(), "result", runnerv1.Result_RESULT_FAILURE, "reason", "shutdown")
+			return
+		}
+
+		if cancelledOnForge(rep) {
+			stopCancelledTask(ctx, cfg.K8sClient, snapMgr, ns, task.GetId(), created.Name, rep, snapshotPVCName)
+			slog.Info("task completed", "task_id", task.GetId(), "result", runnerv1.Result_RESULT_CANCELLED, "reason", "cancelled on the forge")
 			return
 		}
 
@@ -1269,6 +1333,45 @@ func runShutdownRecovery(client kubernetes.Interface, snapMgr *snapshot.Manager,
 			slog.Warn("shutdown recovery: snapshot PVC delete failed",
 				"task_id", taskID, "pvc", snapshotPVCName, "error", err)
 		}
+	}
+}
+
+// cancelledOnForge reports whether the forge has said the task was
+// cancelled.
+func cancelledOnForge(rep *reporter.Reporter) bool {
+	select {
+	case <-rep.Cancelled():
+		return true
+	default:
+		return false
+	}
+}
+
+// stopCancelledTask ends a task whose run or job was cancelled on the forge
+// (#30). It deletes the Job at once: the garbage collector then removes its
+// pod and the Secrets it owns, and the pod's quota and the capacity slot
+// come free without waiting for activeDeadlineSeconds. The snapshot-cache
+// PVC isn't owned by the Job, so it goes explicitly, unsnapshotted. The
+// forge gets the logs so far and the CANCELLED result. The cache token is
+// revoked when the handler returns.
+func stopCancelledTask(ctx context.Context, client kubernetes.Interface, snapMgr *snapshot.Manager, namespace string, taskID int64, jobName string, rep *reporter.Reporter, snapshotPVCName string) {
+	slog.Info("task cancelled on the forge, deleting its job", "task_id", taskID, "job", jobName, "namespace", namespace)
+	rep.AddLog("drawbar: the run was cancelled; stopping the job")
+
+	propagation := metav1.DeletePropagationBackground
+	if err := client.BatchV1().Jobs(namespace).Delete(ctx, jobName,
+		metav1.DeleteOptions{PropagationPolicy: &propagation}); err != nil && !apierrors.IsNotFound(err) {
+		slog.Warn("failed to delete cancelled job", "task_id", taskID, "job", jobName, "namespace", namespace, "error", err)
+	}
+
+	if snapshotPVCName != "" && snapMgr != nil {
+		if err := snapMgr.DeletePVC(ctx, snapshotPVCName); err != nil {
+			slog.Warn("failed to delete cancelled task's cache PVC", "task_id", taskID, "pvc", snapshotPVCName, "error", err)
+		}
+	}
+
+	if err := rep.Close(ctx, runnerv1.Result_RESULT_CANCELLED); err != nil {
+		slog.Error("failed to report final result", "task_id", taskID, "error", err)
 	}
 }
 

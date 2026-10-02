@@ -44,6 +44,11 @@ type Reporter struct {
 	// pending holds the merged result of a step's parts reported so far,
 	// for steps that run as several specs (a composite action's parts).
 	pending map[int]runnerv1.Result
+
+	// cancelled is closed, once, when the forge answers an UpdateTask with
+	// the task cancelled (#30).
+	cancelled     chan struct{}
+	cancelledOnce sync.Once
 }
 
 // New creates a reporter for a task with the given number of steps.
@@ -59,6 +64,7 @@ func New(client Client, taskID int64, numSteps int, interval time.Duration) *Rep
 		interval:    interval,
 		currentStep: -1,
 		pending:     make(map[int]runnerv1.Result),
+		cancelled:   make(chan struct{}),
 		state: &runnerv1.TaskState{
 			Id:    taskID,
 			Steps: steps,
@@ -410,15 +416,26 @@ func (r *Reporter) flushState(ctx context.Context, final bool) error {
 		}
 	}
 
-	// Check if the server cancelled the task.
-	if resp.Msg.GetState() != nil && resp.Msg.GetState().GetResult() == runnerv1.Result_RESULT_CANCELLED {
-		if r.cancel != nil {
+	// The forge echoes the task's state: a run or job cancelled there
+	// comes back CANCELLED. Tell the task handler, which stops the Job
+	// and closes the reporter (#30). Once the task is done, a final
+	// flush is expected to echo it; that isn't news.
+	if !final && resp.Msg.GetState().GetResult() == runnerv1.Result_RESULT_CANCELLED {
+		r.cancelledOnce.Do(func() {
 			slog.Info("task cancelled by server", "task_id", r.taskID)
-			r.cancel()
-		}
+			close(r.cancelled)
+		})
 	}
 
 	return nil
+}
+
+// Cancelled is closed when the forge reports the task cancelled: the run
+// or job was cancelled there while the task ran. The reporter keeps
+// flushing; the owner stops the work and calls Close with
+// RESULT_CANCELLED.
+func (r *Reporter) Cancelled() <-chan struct{} {
+	return r.cancelled
 }
 
 // formatStepResults renders a compact "0=SUCCESS,1=SUCCESS,2=UNSPECIFIED"

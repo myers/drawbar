@@ -47,6 +47,10 @@ type fakeForgejoServer struct {
 	logLines   []string
 	taskCalls  int
 	lastResult runnerv1.Result
+	// cancelAfter, when set, makes the forge answer every UpdateTask
+	// from that call on with the task cancelled, as Gitea and Forgejo do
+	// once a run is cancelled (#30).
+	cancelAfter int
 }
 
 func (f *fakeForgejoServer) serveMux(prefix string) *http.ServeMux {
@@ -77,8 +81,12 @@ func (f *fakeForgejoServer) serveMux(prefix string) *http.ServeMux {
 			if req.Msg.State != nil && req.Msg.State.Result != runnerv1.Result_RESULT_UNSPECIFIED {
 				f.lastResult = req.Msg.State.Result
 			}
+			resp := &runnerv1.UpdateTaskResponse{}
+			if f.cancelAfter > 0 && f.taskCalls >= f.cancelAfter {
+				resp.State = &runnerv1.TaskState{Id: req.Msg.GetState().GetId(), Result: runnerv1.Result_RESULT_CANCELLED}
+			}
 			f.mu.Unlock()
-			return connect.NewResponse(&runnerv1.UpdateTaskResponse{}), nil
+			return connect.NewResponse(resp), nil
 		},
 	))
 
@@ -1095,6 +1103,110 @@ jobs:
 	jobs, err := k8sClient.BatchV1().Jobs("test-ns").List(context.Background(), metav1.ListOptions{})
 	require.NoError(t, err)
 	assert.Empty(t, jobs.Items, "recovery branch should delete the k8s Job")
+}
+
+// recordingCache is a cacheRegistrar that records whether the job's cache
+// token was released.
+type recordingCache struct {
+	mu       sync.Mutex
+	released bool
+}
+
+func (c *recordingCache) RegisterJob(cache.Scope, ...string) (string, func()) {
+	return "http://cache.example/cache/tok", func() {
+		c.mu.Lock()
+		c.released = true
+		c.mu.Unlock()
+	}
+}
+
+// A run cancelled on the forge stops its Job: the handler deletes it,
+// reports CANCELLED with the logs so far, releases the cache token and
+// returns, freeing its capacity slot (#30). The handler's own ctx is not
+// cancelled: this isn't a controller shutdown.
+func TestMakeTaskHandler_ServerCancelDeletesJob(t *testing.T) {
+	taskID := int64(300)
+	env := newHandlerTestEnv(t)
+	env.fjs.cancelAfter = 3
+
+	go func() {
+		ctx := t.Context()
+		for {
+			jobs, _ := env.k8sClient.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
+			if len(jobs.Items) > 0 {
+				env.k8sClient.CoreV1().Pods("test-ns").Create(ctx, &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: fmt.Sprintf("drawbar-run-%d-pod", taskID), Namespace: "test-ns",
+						Labels: map[string]string{"job-name": jobs.Items[0].Name},
+					},
+					Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+						Name: "runner", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+					}}},
+				}, metav1.CreateOptions{})
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}()
+
+	rc := &recordingCache{}
+	handler := makeTaskHandler(TaskHandlerConfig{
+		K8sClient:    env.k8sClient,
+		ServerClient: env.forgejoClient,
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
+		Timeout:      5 * time.Minute,
+		CacheHandler: rc,
+		WatchConfig: k8s.WatchConfig{
+			PollInterval: 20 * time.Millisecond,
+			Streamer:     blockingStreamer{},
+		},
+	})
+
+	task := &runnerv1.Task{
+		Id: taskID,
+		WorkflowPayload: []byte(`name: Test
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 600
+`),
+		Context: defaultTaskContext(),
+		Secrets: map[string]string{},
+	}
+
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		handler(context.Background(), task)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("handler did not return after the forge cancelled the task")
+	}
+	assert.Less(t, time.Since(start), 8*time.Second)
+
+	env.assertResult(runnerv1.Result_RESULT_CANCELLED)
+
+	jobs, err := env.k8sClient.BatchV1().Jobs("test-ns").List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, jobs.Items, "a cancelled task's Job is deleted")
+
+	rc.mu.Lock()
+	assert.True(t, rc.released, "the cache token is released")
+	rc.mu.Unlock()
+
+	env.fjs.mu.Lock()
+	assert.Contains(t, strings.Join(env.fjs.logLines, "\n"), "cancelled")
+	env.fjs.mu.Unlock()
 }
 
 // --- Git helpers ---

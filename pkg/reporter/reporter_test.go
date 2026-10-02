@@ -284,12 +284,72 @@ func TestReporter_ServerCancellation(t *testing.T) {
 	err := rep.Flush(context.Background())
 	require.NoError(t, err)
 
-	// Give the cancel a moment to propagate.
-	time.Sleep(50 * time.Millisecond)
+	// The task handler learns of the cancel through Cancelled (#30).
+	select {
+	case <-rep.Cancelled():
+	case <-time.After(time.Second):
+		t.Fatal("Cancelled() not closed after the forge answered CANCELLED")
+	}
+}
 
-	// The reporter's internal cancel should have been called.
-	// We can verify by checking if the daemon context is done.
-	// (Indirectly verified: the daemon goroutine should stop.)
+func TestReporter_CancelledOpenWhileRunning(t *testing.T) {
+	mc := newMockClient()
+	rep := New(mc, 1, 1, time.Hour)
+	require.NoError(t, rep.Flush(context.Background()))
+
+	select {
+	case <-rep.Cancelled():
+		t.Fatal("Cancelled() closed while the forge reports the task running")
+	default:
+	}
+}
+
+// A cancel seen before the daemon runs (or with no daemon at all) still
+// reaches the handler, and a second one doesn't panic on a closed channel.
+func TestReporter_CancelledWithoutDaemon(t *testing.T) {
+	mc := newMockClient()
+	mc.taskResp = &runnerv1.UpdateTaskResponse{
+		State: &runnerv1.TaskState{Result: runnerv1.Result_RESULT_CANCELLED},
+	}
+	rep := New(mc, 1, 1, time.Hour)
+	require.NoError(t, rep.Flush(context.Background()))
+	require.NoError(t, rep.Flush(context.Background()))
+
+	select {
+	case <-rep.Cancelled():
+	default:
+		t.Fatal("Cancelled() not closed")
+	}
+}
+
+// After a server-side cancel, Close still ships the logs so far and the
+// terminal CANCELLED state (#30).
+func TestReporter_CloseAfterServerCancel(t *testing.T) {
+	mc := newMockClient()
+	mc.taskResp = &runnerv1.UpdateTaskResponse{
+		State: &runnerv1.TaskState{Result: runnerv1.Result_RESULT_CANCELLED},
+	}
+	rep := New(mc, 1, 2, time.Hour)
+	rep.RunDaemon(context.Background())
+	rep.StartStep(0)
+	rep.AddLog("working...")
+	require.NoError(t, rep.Flush(context.Background()))
+	<-rep.Cancelled()
+
+	rep.AddLog("drawbar: cancelled")
+	require.NoError(t, rep.Close(context.Background(), runnerv1.Result_RESULT_CANCELLED))
+
+	term := mc.getTerminalCall()
+	require.NotNil(t, term)
+	assert.Equal(t, runnerv1.Result_RESULT_CANCELLED, term.State.Result)
+	for _, s := range term.State.Steps {
+		assert.Equal(t, runnerv1.Result_RESULT_CANCELLED, s.Result)
+	}
+	logs := mc.getLogCalls()
+	require.NotEmpty(t, logs)
+	last := logs[len(logs)-1]
+	assert.True(t, last.NoMore)
+	assert.Equal(t, "drawbar: cancelled", last.Rows[len(last.Rows)-1].GetContent())
 }
 
 func TestReporter_LogsBeforeAnyStep(t *testing.T) {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
+	"connectrpc.com/connect"
 	"github.com/myers/drawbar/pkg/cache"
 	"github.com/myers/drawbar/pkg/config"
 	"github.com/myers/drawbar/pkg/expressions"
@@ -73,11 +74,13 @@ func TestCleanupOrphanedJobs(t *testing.T) {
 			Namespace: ns,
 			Labels:    map[string]string{"app.kubernetes.io/managed-by": "drawbar"},
 		},
-		Status: batchv1.JobStatus{Active: 0},
+		Status: batchv1.JobStatus{Active: 0, Conditions: []batchv1.JobCondition{
+			{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
+		}},
 	}
 
 	client := fake.NewSimpleClientset(activeJob, completedJob)
-	cleanupOrphanedJobs(ctx, client, ns)
+	cleanupOrphanedJobs(ctx, client, ns, nil)
 
 	// Active job should be deleted.
 	jobs, err := client.BatchV1().Jobs(ns).List(ctx, metav1.ListOptions{})
@@ -95,7 +98,7 @@ func TestCleanupOrphanedJobs_NoJobs(t *testing.T) {
 	ctx := context.Background()
 	client := fake.NewSimpleClientset()
 	// Should not panic or error.
-	cleanupOrphanedJobs(ctx, client, "empty-ns")
+	cleanupOrphanedJobs(ctx, client, "empty-ns", nil)
 }
 
 // TestCleanupOrphanedJobs_DeletesCachePVC covers bug 018, finding B: an
@@ -139,7 +142,7 @@ func TestCleanupOrphanedJobs_DeletesCachePVC(t *testing.T) {
 	}
 
 	client := fake.NewSimpleClientset(activeJob, cachePVC, otherPVC)
-	cleanupOrphanedJobs(ctx, client, ns)
+	cleanupOrphanedJobs(ctx, client, ns, nil)
 
 	// Job and the matching PVC are gone.
 	_, err := client.BatchV1().Jobs(ns).Get(ctx, "active-job", metav1.GetOptions{})
@@ -169,14 +172,14 @@ func TestCleanupOrphanedJobs_NoTaskIDLabel(t *testing.T) {
 	}
 
 	client := fake.NewSimpleClientset(activeJob)
-	cleanupOrphanedJobs(ctx, client, ns)
+	cleanupOrphanedJobs(ctx, client, ns, nil)
 
 	_, err := client.BatchV1().Jobs(ns).Get(ctx, "legacy-job", metav1.GetOptions{})
 	assert.Error(t, err)
 }
 
 // TestCleanupOrphanedJobs_CompletedJobLeavesPVC: cleanupOrphanedJobs only
-// targets Jobs with Active > 0 (still-running orphans). A completed Job and
+// targets unfinished Jobs (still-running orphans). A completed Job and
 // its PVC are out of scope — TTLSecondsAfterFinished and the in-handler
 // DeletePVC are responsible for those, not this sweep.
 func TestCleanupOrphanedJobs_CompletedJobLeavesPVC(t *testing.T) {
@@ -192,7 +195,9 @@ func TestCleanupOrphanedJobs_CompletedJobLeavesPVC(t *testing.T) {
 				"drawbar.dev/task-id":          "99",
 			},
 		},
-		Status: batchv1.JobStatus{Active: 0},
+		Status: batchv1.JobStatus{Active: 0, Conditions: []batchv1.JobCondition{
+			{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
+		}},
 	}
 	cachePVC := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
@@ -206,13 +211,67 @@ func TestCleanupOrphanedJobs_CompletedJobLeavesPVC(t *testing.T) {
 	}
 
 	client := fake.NewSimpleClientset(completedJob, cachePVC)
-	cleanupOrphanedJobs(ctx, client, ns)
+	cleanupOrphanedJobs(ctx, client, ns, nil)
 
 	// Both still present — out of scope for this sweep.
 	_, err := client.BatchV1().Jobs(ns).Get(ctx, "completed-job", metav1.GetOptions{})
 	assert.NoError(t, err)
 	_, err = client.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "cache-99", metav1.GetOptions{})
 	assert.NoError(t, err)
+}
+
+// probeForge answers the orphan sweep's task-state probe with a fixed
+// result per task and records which tasks it was asked about.
+type probeForge struct {
+	results map[int64]runnerv1.Result
+	asked   []int64
+}
+
+func (f *probeForge) UpdateTask(_ context.Context, req *connect.Request[runnerv1.UpdateTaskRequest]) (*connect.Response[runnerv1.UpdateTaskResponse], error) {
+	id := req.Msg.GetState().GetId()
+	f.asked = append(f.asked, id)
+	if req.Msg.GetState().GetResult() != runnerv1.Result_RESULT_UNSPECIFIED || len(req.Msg.GetState().GetSteps()) > 0 {
+		return nil, fmt.Errorf("the sweep must only probe, never report")
+	}
+	return connect.NewResponse(&runnerv1.UpdateTaskResponse{
+		State: &runnerv1.TaskState{Id: id, Result: f.results[id]},
+	}), nil
+}
+
+// A Job whose pod never became active (a quota-blocked or stuck pod) is
+// unfinished too: after a restart during a task the forge cancelled, the
+// sweep deletes it and its PVC, and asks the forge where the task stands
+// (#30).
+func TestCleanupOrphanedJobs_UnfinishedWithoutActivePod(t *testing.T) {
+	ctx := context.Background()
+	ns := "test-ns"
+	taskLabels := func(id string) map[string]string {
+		return map[string]string{"app.kubernetes.io/managed-by": "drawbar", "drawbar.dev/task-id": id}
+	}
+	pending := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "drawbar-run-109", Namespace: ns, Labels: taskLabels("109")},
+	}
+	failed := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "drawbar-run-110", Namespace: ns, Labels: taskLabels("110")},
+		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{
+			{Type: batchv1.JobFailed, Status: corev1.ConditionTrue},
+		}},
+	}
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "cache-109", Namespace: ns, Labels: taskLabels("109")},
+	}
+	client := fake.NewSimpleClientset(pending, failed, pvc)
+	forge := &probeForge{results: map[int64]runnerv1.Result{109: runnerv1.Result_RESULT_CANCELLED}}
+
+	cleanupOrphanedJobs(ctx, client, ns, forge)
+
+	_, err := client.BatchV1().Jobs(ns).Get(ctx, "drawbar-run-109", metav1.GetOptions{})
+	assert.Error(t, err, "the unfinished Job is deleted")
+	_, err = client.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "cache-109", metav1.GetOptions{})
+	assert.Error(t, err, "its cache PVC is deleted")
+	_, err = client.BatchV1().Jobs(ns).Get(ctx, "drawbar-run-110", metav1.GetOptions{})
+	assert.NoError(t, err, "a finished Job is left to its TTL")
+	assert.Equal(t, []int64{109}, forge.asked)
 }
 
 // --- convertServices ---

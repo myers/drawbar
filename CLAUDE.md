@@ -95,6 +95,9 @@ on success: snapshot workspace (optional)  ->  TTL cleanup
 - `pkg/reporter/` — batches log rows + step state and pushes them to the
   forge via `UpdateLog` / `UpdateTask`. Also parses workflow commands
   (`::set-output::`, `::add-mask::`, etc.) and masks secrets in logs.
+  A run cancelled on the forge comes back in the `UpdateTask` reply and
+  closes `Reporter.Cancelled()`; the task handler then deletes the Job
+  and reports CANCELLED (#30).
 - `pkg/server/` — Forgejo gRPC client, registration, credential store
   (`FileStore` for local dev, `SecretStore` for in-cluster), poll loop.
 - `pkg/snapshot/` — VolumeSnapshot / PVC-from-snapshot lifecycle for the
