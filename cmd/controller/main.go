@@ -376,7 +376,7 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 		CacheHandler:     cacheIssuer,
 		JobSecrets:       cfg.Runner.JobSecrets,
 		ActionCache:      actionCache,
-		WatchConfig:      deps.watchCfg,
+		WatchConfig:      watchConfig(deps.watchCfg, cfg.Runner),
 		SnapshotManager:  snapMgr,
 		ActiveJobs:       &activeJobs,
 		AptProxyURL:      cfg.Runner.AptProxyURL,
@@ -1236,12 +1236,12 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		}
 		debugEnabled := task.GetSecrets()["ACTIONS_STEP_DEBUG"] == "true"
 		watchCfg.CommandProc = reporter.NewCommandProcessor(rep, debugEnabled)
-		result, err := k8s.WatchJob(watchCtx, cfg.K8sClient, ns, created.Name, rep, watchCfg)
-		if err != nil && !cancelledOnForge(rep) {
+		result, watchErr := k8s.WatchJob(watchCtx, cfg.K8sClient, ns, created.Name, rep, watchCfg)
+		if watchErr != nil && !cancelledOnForge(rep) {
 			// The error can carry a failing container's last log lines
 			// (formatPodFailure): mask it for the controller log too (#14).
-			slog.Error("job watch error", "task_id", task.GetId(), "error", rep.Mask(err.Error()))
-			rep.AddLog(fmt.Sprintf("Job execution error: %v", err))
+			slog.Error("job watch error", "task_id", task.GetId(), "error", rep.Mask(watchErr.Error()))
+			rep.AddLog(fmt.Sprintf("Job execution error: %v", watchErr))
 			result = runnerv1.Result_RESULT_FAILURE
 		}
 
@@ -1259,6 +1259,20 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		if cancelledOnForge(rep) {
 			stopCancelledTask(ctx, cfg.K8sClient, snapMgr, ns, task.GetId(), created.Name, rep, snapshotPVCName)
 			slog.Info("task completed", "task_id", task.GetId(), "result", runnerv1.Result_RESULT_CANCELLED, "reason", "cancelled on the forge")
+			return
+		}
+
+		// The watch gave up on the job with its pod unfinished: stuck
+		// (a pull that keeps failing, a crash-looping service, no room to
+		// schedule), failed, or no longer readable. Delete the Job now, as
+		// for a cancelled run, so its pod stops holding requests until
+		// activeDeadlineSeconds and the next job can run (#28).
+		if watchErr != nil {
+			deleteTaskJob(ctx, cfg.K8sClient, snapMgr, ns, task.GetId(), created.Name, snapshotPVCName)
+			if err := rep.Close(ctx, runnerv1.Result_RESULT_FAILURE); err != nil {
+				slog.Error("failed to report final result", "task_id", task.GetId(), "error", err)
+			}
+			slog.Info("task completed", "task_id", task.GetId(), "result", runnerv1.Result_RESULT_FAILURE, "reason", "job pod gave up on")
 			return
 		}
 
@@ -1286,6 +1300,24 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 
 		slog.Info("task completed", "task_id", task.GetId(), "result", result)
 	}
+}
+
+// watchConfig is the job watch's config: base (the defaults when zero)
+// with the operator's thresholds for giving up on a stuck job pod (#28).
+func watchConfig(base k8s.WatchConfig, r config.RunnerConfig) k8s.WatchConfig {
+	if base.PollInterval == 0 {
+		base = k8s.DefaultWatchConfig()
+	}
+	if r.ImagePullTimeout > 0 {
+		base.ImagePullTimeout = r.ImagePullTimeout
+	}
+	if r.CrashLoopRestarts > 0 {
+		base.CrashLoopRestarts = r.CrashLoopRestarts
+	}
+	if r.UnschedulableTimeout > 0 {
+		base.UnschedulableTimeout = r.UnschedulableTimeout
+	}
+	return base
 }
 
 // reportFailure sends a simple failure report for a task that couldn't be executed.
@@ -1358,20 +1390,32 @@ func stopCancelledTask(ctx context.Context, client kubernetes.Interface, snapMgr
 	slog.Info("task cancelled on the forge, deleting its job", "task_id", taskID, "job", jobName, "namespace", namespace)
 	rep.AddLog("drawbar: the run was cancelled; stopping the job")
 
+	deleteTaskJob(ctx, client, snapMgr, namespace, taskID, jobName, snapshotPVCName)
+
+	if err := rep.Close(ctx, runnerv1.Result_RESULT_CANCELLED); err != nil {
+		slog.Error("failed to report final result", "task_id", taskID, "error", err)
+	}
+}
+
+// deleteTaskJob deletes a task's Job at once, for a run cancelled on the
+// forge (#30) or a job pod the watch gave up on (#28). The garbage
+// collector then removes its pod and the Secrets it owns (manifest, pull
+// credentials), and the pod's quota and requests come free without waiting
+// for activeDeadlineSeconds. The snapshot-cache PVC isn't owned by the Job,
+// so it goes explicitly, unsnapshotted.
+func deleteTaskJob(ctx context.Context, client kubernetes.Interface, snapMgr *snapshot.Manager, namespace string, taskID int64, jobName string, snapshotPVCName string) {
 	propagation := metav1.DeletePropagationBackground
 	if err := client.BatchV1().Jobs(namespace).Delete(ctx, jobName,
 		metav1.DeleteOptions{PropagationPolicy: &propagation}); err != nil && !apierrors.IsNotFound(err) {
-		slog.Warn("failed to delete cancelled job", "task_id", taskID, "job", jobName, "namespace", namespace, "error", err)
+		slog.Warn("failed to delete task's job", "task_id", taskID, "job", jobName, "namespace", namespace, "error", err)
+	} else if err == nil {
+		slog.Info("deleted task's job", "task_id", taskID, "job", jobName, "namespace", namespace)
 	}
 
 	if snapshotPVCName != "" && snapMgr != nil {
 		if err := snapMgr.DeletePVC(ctx, snapshotPVCName); err != nil {
-			slog.Warn("failed to delete cancelled task's cache PVC", "task_id", taskID, "pvc", snapshotPVCName, "error", err)
+			slog.Warn("failed to delete task's cache PVC", "task_id", taskID, "pvc", snapshotPVCName, "error", err)
 		}
-	}
-
-	if err := rep.Close(ctx, runnerv1.Result_RESULT_CANCELLED); err != nil {
-		slog.Error("failed to report final result", "task_id", taskID, "error", err)
 	}
 }
 

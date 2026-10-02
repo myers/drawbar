@@ -72,6 +72,18 @@ type RunnerConfig struct {
 	// then inherits: any workflow could pull (and run) whatever those
 	// credentials can read. Name an account with no pull secrets.
 	JobServiceAccount string `yaml:"job_service_account"`
+	// A job pod that can't make progress is given up on (#28): the task
+	// fails with the kubelet's or scheduler's reason and its Job is
+	// deleted, instead of holding its requests until the job timeout.
+	// ImagePullTimeout is how long any container's image pull may keep
+	// failing (default 2m). CrashLoopRestarts is how many restarts a
+	// crash-looping container, such as a service, gets (default 3).
+	// UnschedulableTimeout is how long the pod may wait unschedulable, or
+	// the Job podless under a ResourceQuota (default 10m); keep it long
+	// enough for another job's resources to free.
+	ImagePullTimeout     time.Duration `yaml:"image_pull_timeout"`
+	CrashLoopRestarts    int32         `yaml:"crash_loop_restarts"`
+	UnschedulableTimeout time.Duration `yaml:"unschedulable_timeout"`
 }
 
 // JobResources caps a container of every job pod: runner.job_resources the
@@ -187,6 +199,10 @@ func Default() *Config {
 			SeccompProfile: "RuntimeDefault",
 
 			ActionsRefreshInterval: time.Hour,
+
+			ImagePullTimeout:     2 * time.Minute,
+			CrashLoopRestarts:    3,
+			UnschedulableTimeout: 10 * time.Minute,
 		},
 		Cache: CacheConfig{
 			Enabled:      true,
@@ -265,6 +281,15 @@ func Load(path string) (*Config, error) {
 	if cfg.Runner.ActionsRefreshInterval == 0 {
 		cfg.Runner.ActionsRefreshInterval = defaults.Runner.ActionsRefreshInterval
 	}
+	if cfg.Runner.ImagePullTimeout == 0 {
+		cfg.Runner.ImagePullTimeout = defaults.Runner.ImagePullTimeout
+	}
+	if cfg.Runner.CrashLoopRestarts == 0 {
+		cfg.Runner.CrashLoopRestarts = defaults.Runner.CrashLoopRestarts
+	}
+	if cfg.Runner.UnschedulableTimeout == 0 {
+		cfg.Runner.UnschedulableTimeout = defaults.Runner.UnschedulableTimeout
+	}
 	if cfg.Log.Level == "" {
 		cfg.Log.Level = defaults.Log.Level
 	}
@@ -340,6 +365,19 @@ func (c *Config) Validate() error {
 	}
 	if c.Runner.ShutdownTimeout > c.Runner.Timeout {
 		return fmt.Errorf("runner.shutdown_timeout (%s) must be <= runner.timeout (%s)", c.Runner.ShutdownTimeout, c.Runner.Timeout)
+	}
+
+	if c.Runner.ImagePullTimeout < 10*time.Second {
+		return fmt.Errorf("runner.image_pull_timeout must be >= 10s (got %s)", c.Runner.ImagePullTimeout)
+	}
+	if c.Runner.CrashLoopRestarts < 1 {
+		return fmt.Errorf("runner.crash_loop_restarts must be >= 1 (got %d)", c.Runner.CrashLoopRestarts)
+	}
+	if c.Runner.UnschedulableTimeout < 1*time.Minute {
+		return fmt.Errorf("runner.unschedulable_timeout must be >= 1m (got %s)", c.Runner.UnschedulableTimeout)
+	}
+	if c.Runner.UnschedulableTimeout > c.Runner.Timeout || c.Runner.ImagePullTimeout > c.Runner.Timeout {
+		return fmt.Errorf("runner.image_pull_timeout and runner.unschedulable_timeout must be <= runner.timeout (%s)", c.Runner.Timeout)
 	}
 
 	if _, err := c.Runner.JobResources.Requirements(); err != nil {
@@ -486,6 +524,21 @@ func (c *Config) applyEnvOverrides() {
 	}
 	if v := os.Getenv("RUNNER_JOB_SERVICE_ACCOUNT"); v != "" {
 		c.Runner.JobServiceAccount = v
+	}
+	if v := os.Getenv("RUNNER_IMAGE_PULL_TIMEOUT"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			c.Runner.ImagePullTimeout = d
+		}
+	}
+	if v := os.Getenv("RUNNER_CRASH_LOOP_RESTARTS"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 32); err == nil {
+			c.Runner.CrashLoopRestarts = int32(n)
+		}
+	}
+	if v := os.Getenv("RUNNER_UNSCHEDULABLE_TIMEOUT"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			c.Runner.UnschedulableTimeout = d
+		}
 	}
 	if v := os.Getenv("RUNNER_SHUTDOWN_TIMEOUT"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {

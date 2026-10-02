@@ -1209,6 +1209,104 @@ jobs:
 	env.fjs.mu.Unlock()
 }
 
+// A job pod that can't make progress (here: a service whose image can't
+// be pulled) fails the task with the kubelet's reason and deletes the Job
+// at once, instead of holding its requests until activeDeadlineSeconds
+// (#28).
+func TestMakeTaskHandler_StuckPodFailsAndDeletesJob(t *testing.T) {
+	taskID := int64(301)
+	env := newHandlerTestEnv(t)
+
+	go func() {
+		ctx := t.Context()
+		for {
+			jobs, _ := env.k8sClient.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
+			if len(jobs.Items) > 0 {
+				env.k8sClient.CoreV1().Pods("test-ns").Create(ctx, &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: fmt.Sprintf("drawbar-run-%d-pod", taskID), Namespace: "test-ns",
+						Labels: map[string]string{"job-name": jobs.Items[0].Name},
+					},
+					Status: corev1.PodStatus{
+						Phase: corev1.PodPending,
+						InitContainerStatuses: []corev1.ContainerStatus{{
+							Name: "svc-db", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+								Reason: "ImagePullBackOff", Message: `Back-off pulling image "postgres:no-such-tag"`,
+							}},
+						}},
+					},
+				}, metav1.CreateOptions{})
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}()
+
+	rc := &recordingCache{}
+	handler := makeTaskHandler(TaskHandlerConfig{
+		K8sClient:    env.k8sClient,
+		ServerClient: env.forgejoClient,
+		Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+		Namespace:    "test-ns",
+		Timeout:      5 * time.Minute,
+		CacheHandler: rc,
+		WatchConfig: k8s.WatchConfig{
+			PollInterval:     20 * time.Millisecond,
+			Streamer:         blockingStreamer{},
+			ImagePullTimeout: 100 * time.Millisecond,
+		},
+	})
+
+	task := &runnerv1.Task{
+		Id: taskID,
+		WorkflowPayload: []byte(`name: Test
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: postgres:no-such-tag
+    steps:
+      - run: echo hi
+`),
+		Context: defaultTaskContext(),
+		Secrets: map[string]string{},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		handler(context.Background(), task)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("handler did not give up on the stuck pod")
+	}
+
+	env.assertResult(runnerv1.Result_RESULT_FAILURE)
+
+	jobs, err := env.k8sClient.BatchV1().Jobs("test-ns").List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, jobs.Items, "a stuck task's Job is deleted")
+
+	rc.mu.Lock()
+	assert.True(t, rc.released, "the cache token is released")
+	rc.mu.Unlock()
+
+	env.fjs.mu.Lock()
+	logs := strings.Join(env.fjs.logLines, "\n")
+	env.fjs.mu.Unlock()
+	assert.Contains(t, logs, "svc-db")
+	assert.Contains(t, logs, "ImagePullBackOff")
+	assert.Contains(t, logs, "postgres:no-such-tag")
+}
+
 // --- Git helpers ---
 
 func setupActionRepo(t *testing.T, org, repo string, files map[string]string) (string, string, string) {

@@ -38,6 +38,23 @@ type WatchConfig struct {
 	// exit, where the kubelet may not have propagated Terminated to the
 	// apiserver yet). Zero falls back to defaultLogErrorTerminationTimeout.
 	LogErrorTerminationTimeout time.Duration
+
+	// When a job pod that can't make progress is given up on (#28), so it
+	// fails with a reason instead of holding its requests until the Job's
+	// activeDeadlineSeconds. Zero values fall back to the defaults in
+	// WatchJob; the lower-level waits take them as given.
+	//
+	// ImagePullTimeout is how long any container's image pull may keep
+	// failing (ErrImagePull, ImagePullBackOff) before the job fails.
+	ImagePullTimeout time.Duration
+	// CrashLoopRestarts is how many restarts a crash-looping container (a
+	// service sidecar, in practice) gets before the job fails.
+	CrashLoopRestarts int32
+	// UnschedulableTimeout is how long the pod may stay unschedulable
+	// (Insufficient memory, ...), or the Job podless (a ResourceQuota
+	// refusing its pod), before the job fails. Keep it long enough for
+	// another job's resources to free.
+	UnschedulableTimeout time.Duration
 }
 
 // DefaultWatchConfig returns production defaults.
@@ -45,6 +62,9 @@ func DefaultWatchConfig() WatchConfig {
 	return WatchConfig{
 		PollInterval:               500 * time.Millisecond,
 		LogErrorTerminationTimeout: defaultLogErrorTerminationTimeout,
+		ImagePullTimeout:           DefaultImagePullTimeout,
+		CrashLoopRestarts:          DefaultCrashLoopRestarts,
+		UnschedulableTimeout:       DefaultUnschedulableTimeout,
 	}
 }
 
@@ -78,16 +98,25 @@ func watchJobWith(ctx context.Context, client kubernetes.Interface, streamer Log
 	if cfg.LogErrorTerminationTimeout == 0 {
 		cfg.LogErrorTerminationTimeout = defaultLogErrorTerminationTimeout
 	}
+	if cfg.ImagePullTimeout == 0 {
+		cfg.ImagePullTimeout = DefaultImagePullTimeout
+	}
+	if cfg.CrashLoopRestarts == 0 {
+		cfg.CrashLoopRestarts = DefaultCrashLoopRestarts
+	}
+	if cfg.UnschedulableTimeout == 0 {
+		cfg.UnschedulableTimeout = DefaultUnschedulableTimeout
+	}
 
 	// Wait for the pod.
-	podName, err := waitForPod(ctx, client, namespace, jobName, cfg.PollInterval)
+	podName, err := waitForPod(ctx, client, namespace, jobName, cfg, rep)
 	if err != nil {
 		return runnerv1.Result_RESULT_FAILURE, fmt.Errorf("waiting for pod: %w", err)
 	}
 	slog.Info("pod created", "pod", podName, "job", jobName)
 
 	// Wait for the runner container to start.
-	if err := waitForContainerRunning(ctx, client, namespace, podName, "runner", cfg.PollInterval); err != nil {
+	if err := waitForContainerRunning(ctx, client, namespace, podName, "runner", cfg, rep); err != nil {
 		return runnerv1.Result_RESULT_FAILURE, fmt.Errorf("waiting for runner container: %w", err)
 	}
 	slog.Info("runner container started", "pod", podName)
@@ -327,8 +356,13 @@ func getContainerResult(ctx context.Context, client kubernetes.Interface, namesp
 	return runnerv1.Result_RESULT_FAILURE, fmt.Errorf("runner container status not found")
 }
 
-func waitForPod(ctx context.Context, client kubernetes.Interface, namespace, jobName string, poll time.Duration) (string, error) {
+// waitForPod waits for the Job's pod. A Job with no pod after
+// cfg.UnschedulableTimeout (a ResourceQuota refusing it, say) fails with the
+// Job's FailedCreate event; a zero timeout waits for ever.
+func waitForPod(ctx context.Context, client kubernetes.Interface, namespace, jobName string, cfg WatchConfig, rep *reporter.Reporter) (string, error) {
 	labelSelector := fmt.Sprintf("job-name=%s", jobName)
+	start := time.Now()
+	noticed := false
 	for {
 		pods, err := client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
 			LabelSelector: labelSelector,
@@ -339,16 +373,43 @@ func waitForPod(ctx context.Context, client kubernetes.Interface, namespace, job
 		if len(pods.Items) > 0 {
 			return pods.Items[0].Name, nil
 		}
+		waited := time.Since(start)
+		if cfg.UnschedulableTimeout > 0 && waited >= cfg.UnschedulableTimeout {
+			reason := jobCreateFailure(ctx, client, namespace, jobName)
+			if reason == "" {
+				reason = "no reason recorded"
+			}
+			return "", fmt.Errorf("job pod can't make progress: no pod created for %s: %s", cfg.UnschedulableTimeout, reason)
+		}
+		// Say once in the job log why the pod isn't there, if the Job
+		// controller has said so; a pod normally appears in a second or two.
+		if !noticed && waited >= podCreateNoticeAfter {
+			noticed = true
+			if reason := jobCreateFailure(ctx, client, namespace, jobName); reason != "" {
+				msg := fmt.Sprintf("the job pod can't be created yet (%s); waiting up to %s", reason, cfg.UnschedulableTimeout)
+				slog.Info("job pod waiting", "job", jobName, "notice", msg)
+				if rep != nil {
+					rep.AddLog("drawbar: " + msg)
+				}
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
-		case <-time.After(poll):
+		case <-time.After(cfg.PollInterval):
 		}
 	}
 }
 
-// waitForContainerRunning waits for a specific container (not init container) to start.
-func waitForContainerRunning(ctx context.Context, client kubernetes.Interface, namespace, podName, containerName string, poll time.Duration) error {
+// podCreateNoticeAfter is how long a Job may be podless before the job log
+// says why.
+const podCreateNoticeAfter = 15 * time.Second
+
+// waitForContainerRunning waits for a specific container (not init
+// container) to start. It fails early when the pod can't make progress
+// (progressWatch), whichever of its containers is stuck.
+func waitForContainerRunning(ctx context.Context, client kubernetes.Interface, namespace, podName, containerName string, cfg WatchConfig, rep *reporter.Reporter) error {
+	progress := newProgressWatch(cfg, rep)
 	for {
 		pod, err := client.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
 		if err != nil {
@@ -360,24 +421,18 @@ func waitForContainerRunning(ctx context.Context, client kubernetes.Interface, n
 		}
 
 		for _, cs := range pod.Status.ContainerStatuses {
-			if cs.Name == containerName {
-				if cs.State.Running != nil || cs.State.Terminated != nil {
-					return nil
-				}
-				if cs.State.Waiting != nil {
-					reason := cs.State.Waiting.Reason
-					switch reason {
-					case "ImagePullBackOff", "ErrImagePull", "InvalidImageName", "CreateContainerConfigError":
-						return fmt.Errorf("%s: %s", reason, cs.State.Waiting.Message)
-					}
-				}
+			if cs.Name == containerName && (cs.State.Running != nil || cs.State.Terminated != nil) {
+				return nil
 			}
+		}
+		if stuck := progress.check(pod, time.Now()); stuck != nil {
+			return stuckError(ctx, client, namespace, podName, stuck)
 		}
 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(poll):
+		case <-time.After(cfg.PollInterval):
 		}
 	}
 }

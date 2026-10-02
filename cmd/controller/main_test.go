@@ -1520,3 +1520,17 @@ jobs:
 	assert.Equal(t, "k-linux-octo-4", key)
 	assert.Equal(t, []string{"target-linux"}, paths)
 }
+
+// The operator's thresholds for a stuck job pod reach the watch (#28).
+func TestWatchConfig_AppliesStuckPodThresholds(t *testing.T) {
+	w := watchConfig(k8s.WatchConfig{}, config.RunnerConfig{
+		ImagePullTimeout: 5 * time.Minute, CrashLoopRestarts: 7, UnschedulableTimeout: 20 * time.Minute,
+	})
+	assert.Equal(t, k8s.DefaultWatchConfig().PollInterval, w.PollInterval)
+	assert.Equal(t, 5*time.Minute, w.ImagePullTimeout)
+	assert.Equal(t, int32(7), w.CrashLoopRestarts)
+	assert.Equal(t, 20*time.Minute, w.UnschedulableTimeout)
+
+	w = watchConfig(k8s.WatchConfig{PollInterval: time.Millisecond}, config.RunnerConfig{})
+	assert.Equal(t, time.Millisecond, w.PollInterval)
+}

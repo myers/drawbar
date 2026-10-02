@@ -17,6 +17,15 @@ data:
       fetch_timeout: {{ .Values.runner.fetchTimeout | quote }}
       timeout: {{ .Values.runner.timeout | quote }}
       shutdown_timeout: {{ .Values.runner.shutdownTimeout | quote }}
+      {{- if .Values.runner.imagePullTimeout }}
+      image_pull_timeout: {{ .Values.runner.imagePullTimeout | quote }}
+      {{- end }}
+      {{- if .Values.runner.crashLoopRestarts }}
+      crash_loop_restarts: {{ .Values.runner.crashLoopRestarts }}
+      {{- end }}
+      {{- if .Values.runner.unschedulableTimeout }}
+      unschedulable_timeout: {{ .Values.runner.unschedulableTimeout | quote }}
+      {{- end }}
       {{- if .Values.runner.gitCloneUrl }}
       git_clone_url: {{ .Values.runner.gitCloneUrl | quote }}
       {{- end }}

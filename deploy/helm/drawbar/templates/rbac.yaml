@@ -14,6 +14,9 @@ nothing else (drawbar#4). Before adding a verb, point at the call that needs it.
     jobs list, delete     cmd/controller cleanupOrphanedJobs, job teardown
     pods get, list        pkg/k8s waitForPod, container status polling
     pods/log get          pkg/k8s log and state-agent streams
+    events list           pkg/k8s jobCreateFailure: why a Job has no pod
+                          (a ResourceQuota refusing it), for the job log
+                          (drawbar#28)
     pvcs list, delete     cmd/controller cleanupOrphanedCachePVCs, pkg/snapshot
     pvcs create           pkg/snapshot workspace PVCs (snapshot.enabled)
     volumesnapshots       pkg/snapshot create/get/list/delete (snapshot.enabled)
@@ -89,6 +92,9 @@ rules:
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create"]

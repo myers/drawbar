@@ -616,3 +616,54 @@ func TestValidate_ActionSourcePolicy(t *testing.T) {
 	cfg.Runner.ActionsRefreshInterval = 30 * time.Second
 	assert.ErrorContains(t, cfg.Validate(), "runner.actions_refresh_interval")
 }
+
+// Thresholds for giving up on a job pod that can't make progress (#28).
+func TestStuckPodThresholds(t *testing.T) {
+	d := Default().Runner
+	assert.Equal(t, 2*time.Minute, d.ImagePullTimeout)
+	assert.Equal(t, int32(3), d.CrashLoopRestarts)
+	assert.Equal(t, 10*time.Minute, d.UnschedulableTimeout)
+
+	tmp, err := os.CreateTemp("", "drawbar-cfg-*.yaml")
+	require.NoError(t, err)
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString("server:\n  url: https://example\nrunner:\n  labels: [\"x:docker://alpine\"]\n" +
+		"  image_pull_timeout: 5m\n  crash_loop_restarts: 5\n  unschedulable_timeout: 20m\n")
+	require.NoError(t, err)
+	tmp.Close()
+	cfg, err := Load(tmp.Name())
+	require.NoError(t, err)
+	require.NoError(t, cfg.Validate())
+	assert.Equal(t, 5*time.Minute, cfg.Runner.ImagePullTimeout)
+	assert.Equal(t, int32(5), cfg.Runner.CrashLoopRestarts)
+	assert.Equal(t, 20*time.Minute, cfg.Runner.UnschedulableTimeout)
+
+	t.Setenv("RUNNER_IMAGE_PULL_TIMEOUT", "90s")
+	t.Setenv("RUNNER_CRASH_LOOP_RESTARTS", "2")
+	t.Setenv("RUNNER_UNSCHEDULABLE_TIMEOUT", "15m")
+	cfg, err = Load(tmp.Name())
+	require.NoError(t, err)
+	assert.Equal(t, 90*time.Second, cfg.Runner.ImagePullTimeout)
+	assert.Equal(t, int32(2), cfg.Runner.CrashLoopRestarts)
+	assert.Equal(t, 15*time.Minute, cfg.Runner.UnschedulableTimeout)
+}
+
+func TestValidate_StuckPodThresholds(t *testing.T) {
+	base := func() *Config {
+		cfg := Default()
+		cfg.Server.URL = "http://localhost:3000"
+		return cfg
+	}
+	cfg := base()
+	cfg.Runner.ImagePullTimeout = time.Second
+	assert.ErrorContains(t, cfg.Validate(), "runner.image_pull_timeout")
+	cfg = base()
+	cfg.Runner.CrashLoopRestarts = -1
+	assert.ErrorContains(t, cfg.Validate(), "runner.crash_loop_restarts")
+	cfg = base()
+	cfg.Runner.UnschedulableTimeout = 10 * time.Second
+	assert.ErrorContains(t, cfg.Validate(), "runner.unschedulable_timeout")
+	cfg = base()
+	cfg.Runner.UnschedulableTimeout = 4 * time.Hour
+	assert.ErrorContains(t, cfg.Validate(), "runner.unschedulable_timeout")
+}

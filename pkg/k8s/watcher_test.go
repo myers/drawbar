@@ -64,7 +64,7 @@ func TestWaitForPod_Found(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	name, err := waitForPod(ctx, client, "default", "test-job", 10*time.Millisecond)
+	name, err := waitForPod(ctx, client, "default", "test-job", WatchConfig{PollInterval: 10 * time.Millisecond}, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "test-pod", name)
 }
@@ -75,7 +75,7 @@ func TestWaitForPod_Timeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 
-	_, err := waitForPod(ctx, client, "default", "nonexistent", 10*time.Millisecond)
+	_, err := waitForPod(ctx, client, "default", "nonexistent", WatchConfig{PollInterval: 10 * time.Millisecond}, nil)
 	assert.Error(t, err)
 }
 
@@ -92,7 +92,7 @@ func TestWaitForContainerRunning(t *testing.T) {
 	_, err := client.CoreV1().Pods("default").Create(context.Background(), pod, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", 10*time.Millisecond)
+	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", WatchConfig{PollInterval: 10 * time.Millisecond}, nil)
 	assert.NoError(t, err)
 }
 
@@ -114,7 +114,7 @@ func TestWaitForContainerRunning_ImagePullBackOff(t *testing.T) {
 	_, err := client.CoreV1().Pods("default").Create(context.Background(), pod, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", 10*time.Millisecond)
+	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", WatchConfig{PollInterval: 10 * time.Millisecond}, nil)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "ImagePullBackOff")
 }
@@ -128,7 +128,7 @@ func TestWaitForContainerRunning_PodFailed(t *testing.T) {
 	_, err := client.CoreV1().Pods("default").Create(context.Background(), pod, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", 10*time.Millisecond)
+	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", WatchConfig{PollInterval: 10 * time.Millisecond}, nil)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "pod failed")
 	assert.Contains(t, err.Error(), "Evicted")
@@ -159,7 +159,7 @@ func TestWaitForContainerRunning_PodFailed_InitContainerTerminated(t *testing.T)
 	_, err := client.CoreV1().Pods("default").Create(context.Background(), pod, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", 10*time.Millisecond)
+	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", WatchConfig{PollInterval: 10 * time.Millisecond}, nil)
 	require.Error(t, err)
 	msg := err.Error()
 	assert.Contains(t, msg, "pod failed")
@@ -199,7 +199,7 @@ func TestWaitForContainerRunning_PodFailed_SidecarCrashLoopBackOff(t *testing.T)
 	_, err := client.CoreV1().Pods("default").Create(context.Background(), pod, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", 10*time.Millisecond)
+	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", WatchConfig{PollInterval: 10 * time.Millisecond}, nil)
 	require.Error(t, err)
 	msg := err.Error()
 	assert.Contains(t, msg, "init container svc-buildkit")
@@ -233,7 +233,7 @@ func TestWaitForContainerRunning_PodFailed_PrefersFailingInitOverHealthyOnes(t *
 	_, err := client.CoreV1().Pods("default").Create(context.Background(), pod, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", 10*time.Millisecond)
+	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", WatchConfig{PollInterval: 10 * time.Millisecond}, nil)
 	require.Error(t, err)
 	msg := err.Error()
 	assert.Contains(t, msg, "setup-shim")
@@ -310,7 +310,7 @@ func TestWaitForContainerRunning_AlreadyTerminated(t *testing.T) {
 	require.NoError(t, err)
 
 	// Already terminated should return nil (not block).
-	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", 10*time.Millisecond)
+	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", WatchConfig{PollInterval: 10 * time.Millisecond}, nil)
 	assert.NoError(t, err)
 }
 
@@ -542,7 +542,7 @@ func TestWaitForContainerRunning_ErrImagePull(t *testing.T) {
 	_, err := client.CoreV1().Pods("default").Create(context.Background(), pod, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", 10*time.Millisecond)
+	err = waitForContainerRunning(context.Background(), client, "default", "pod1", "runner", WatchConfig{PollInterval: 10 * time.Millisecond}, nil)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "ErrImagePull")
 }

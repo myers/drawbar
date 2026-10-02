@@ -89,7 +89,12 @@ on success: snapshot workspace (optional)  ->  TTL cleanup
   Nothing is dropped silently.
 - `pkg/k8s/` — `client.go` (in/out-of-cluster client), `builder.go` (the
   canonical `BuildJob` that turns a parsed workflow into a `batchv1.Job`),
-  `watcher.go` (pod watch + log stream).
+  `watcher.go` (pod watch + log stream), `progress.go` (gives up on a job
+  pod that can't make progress: a pull failing past
+  `runner.image_pull_timeout`, a container crash-looping past
+  `runner.crash_loop_restarts`, create/start errors at once, unschedulable
+  or podless past `runner.unschedulable_timeout`; the handler then deletes
+  the Job as for a cancelled run, #28).
 - `pkg/labels/` — parsing of `runs-on` label specs like
   `ubuntu-latest:docker://node:24-trixie`.
 - `pkg/reporter/` — batches log rows + step state and pushes them to the

@@ -47,6 +47,13 @@ runner:
   # from it; the old manifest left the kubelet default of 30s, which SIGKILLed
   # the drain before it could report or delete anything.
   shutdownTimeout: 5m
+  # A pod unschedulable this long fails its job (#28). gir has ~57Gi of
+  # allocatable memory free with no jobs and each runner requests 32Gi, so
+  # with capacity 2 the second job routinely waits for the first to finish;
+  # the chart's 10m would fail it behind any long build. The Job's
+  # activeDeadlineSeconds (timeout, 90m) counts the wait too. Image pull
+  # and crash-loop thresholds keep the chart defaults.
+  unschedulableTimeout: 60m
   # No gitCloneUrl: it defaults to server.url. Job pods get it as
   # ACTIONS_RUNTIME_URL/ACTIONS_RESULTS_URL and send their runtime token to
   # it; http://gitea.gitea.svc:3000 carried that token in clear over the pod
