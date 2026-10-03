@@ -215,7 +215,7 @@ jobs:
 | `runner.labels` | Runner labels (image mapping) | `["ubuntu-latest:docker://node:24-trixie"]` |
 | `runner.capacity` | Max concurrent jobs | `1` |
 | `runner.timeout` | Job timeout | `30m` |
-| `runner.fetchInterval` | Task poll interval | `2s` |
+| `runner.fetchInterval` | Task poll interval; idle polls keep this pace, only fetch errors back off (doubling, capped at 60s) | `2s` |
 | `runner.fetchTimeout` | FetchTask RPC timeout | `30s` |
 | `runner.gitCloneUrl` | Override URL for the artifact API in job pods; `https` if `server.url` is | (uses `server.url`) |
 | `runner.jobNamespace` | Namespace for job pods | (release namespace) |

@@ -637,3 +637,106 @@ func TestPoller_DoesNotLatchCursorOnEmptyResponse(t *testing.T) {
 	defer hmu.Unlock()
 	assert.Equal(t, []int64{71, 72}, handled, "both queued tasks must be delivered without an external version bump")
 }
+
+// timedPollerClient records when each FetchTask arrives and answers with
+// errFor(call index) when that returns non-nil, otherwise an empty response.
+type timedPollerClient struct {
+	mu       sync.Mutex
+	interval time.Duration
+	errFor   func(i int) error
+	calls    []time.Time
+}
+
+func (c *timedPollerClient) FetchTask(_ context.Context, _ *connect.Request[runnerv1.FetchTaskRequest]) (*connect.Response[runnerv1.FetchTaskResponse], error) {
+	c.mu.Lock()
+	i := len(c.calls)
+	c.calls = append(c.calls, time.Now())
+	c.mu.Unlock()
+	if c.errFor != nil {
+		if err := c.errFor(i); err != nil {
+			return nil, err
+		}
+	}
+	return connect.NewResponse(&runnerv1.FetchTaskResponse{}), nil
+}
+
+func (c *timedPollerClient) Endpoint() string             { return "" }
+func (c *timedPollerClient) FetchInterval() time.Duration { return c.interval }
+func (c *timedPollerClient) SetRequestKey(_ gouuid.UUID) func() {
+	return func() {}
+}
+
+// runUntilCalls runs the poller until the client has seen n FetchTask calls
+// (or a generous timeout) and returns the gaps between consecutive calls.
+func runUntilCalls(t *testing.T, c *timedPollerClient, n int) []time.Duration {
+	t.Helper()
+	p := NewPoller(c, func(context.Context, *runnerv1.Task) {}, 1, time.Second, false, slog.Default())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { p.Run(ctx); close(done) }()
+	for {
+		c.mu.Lock()
+		got := len(c.calls)
+		c.mu.Unlock()
+		if got >= n || ctx.Err() != nil {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-done
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.calls) < n {
+		t.Fatalf("only %d FetchTask calls before timeout, want %d", len(c.calls), n)
+	}
+	gaps := make([]time.Duration, 0, n-1)
+	for i := 1; i < n; i++ {
+		gaps = append(gaps, c.calls[i].Sub(c.calls[i-1]))
+	}
+	return gaps
+}
+
+// TestPoller_EmptyPollsKeepFixedInterval is the #31 regression test: an idle
+// runner must keep polling at fetch_interval, not back off towards 60 s, so
+// a newly dispatched task is picked up within one interval. An empty
+// response is the normal idle answer (cheap for the forge with
+// tasks_version), not a reason to slow down.
+func TestPoller_EmptyPollsKeepFixedInterval(t *testing.T) {
+	const interval = 5 * time.Millisecond
+	c := &timedPollerClient{interval: interval}
+	gaps := runUntilCalls(t, c, 12)
+	for i, g := range gaps {
+		assert.Less(t, g, 4*interval, "gap %d after %d empty polls grew to %s; want ~%s", i, i+1, g, interval)
+	}
+}
+
+// TestPoller_ErrorsBackOffExponentially: failed fetches (network, 5xx, auth)
+// still back off exponentially from fetch_interval.
+func TestPoller_ErrorsBackOffExponentially(t *testing.T) {
+	const interval = 5 * time.Millisecond
+	boom := connect.NewError(connect.CodeUnavailable, errors.New("boom"))
+	c := &timedPollerClient{interval: interval, errFor: func(int) error { return boom }}
+	gaps := runUntilCalls(t, c, 6)
+	// After 5 consecutive errors the wait is base*2^4 = 80ms.
+	assert.GreaterOrEqual(t, gaps[4], 8*interval, "gaps %v: errors must back off", gaps)
+}
+
+// TestPoller_SuccessResetsErrorBackoff: the first successful (even empty)
+// response after a run of errors returns the loop to fetch_interval.
+func TestPoller_SuccessResetsErrorBackoff(t *testing.T) {
+	const interval = 5 * time.Millisecond
+	boom := connect.NewError(connect.CodeUnavailable, errors.New("boom"))
+	c := &timedPollerClient{interval: interval, errFor: func(i int) error {
+		if i < 4 {
+			return boom
+		}
+		return nil
+	}}
+	gaps := runUntilCalls(t, c, 10)
+	// Call 4 is the first success; every gap from call 4 onwards is base.
+	for i := 4; i < len(gaps); i++ {
+		assert.Less(t, gaps[i], 4*interval, "gaps %v: gap %d should be back at fetch_interval", gaps, i)
+	}
+}
