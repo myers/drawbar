@@ -16,9 +16,13 @@ import (
 
 // ServiceSpec describes a service container (sidecar) for a workflow job.
 type ServiceSpec struct {
-	Name  string
-	Image string
-	Env   map[string]string
+	Name string
+	// Hostname is what the job reaches the service by besides localhost
+	// (#29): a hostAliases entry for 127.0.0.1, since the service shares
+	// the pod's network. Empty = localhost only.
+	Hostname string
+	Image    string
+	Env      map[string]string
 	// SecretEnv is env the container reads from the task's manifest Secret
 	// by secretKeyRef, so its values stay out of the Job and pod spec
 	// (#26). The controller puts every value computed from an expression
@@ -306,6 +310,19 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		jobPullPolicy = workflowPullPolicy
 	}
 
+	// Services are reached by name as on GitHub (#29): they share the
+	// pod's network, so each name is the pod's loopback.
+	var serviceHosts []string
+	for _, svc := range cfg.Services {
+		if svc.Hostname != "" {
+			serviceHosts = append(serviceHosts, svc.Hostname)
+		}
+	}
+	var hostAliases []corev1.HostAlias
+	if len(serviceHosts) > 0 {
+		hostAliases = []corev1.HostAlias{{IP: "127.0.0.1", Hostnames: serviceHosts}}
+	}
+
 	// 2. Wait-for-services.
 	if waitScript := generateWaitScript(cfg.Services); waitScript != "" {
 		initContainers = append(initContainers, corev1.Container{
@@ -465,6 +482,7 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 					ServiceAccountName:           cfg.ServiceAccountName,
 					ImagePullSecrets:             pullSecrets,
 					EnableServiceLinks:           ptr.To(false),
+					HostAliases:                  hostAliases,
 					RestartPolicy:                corev1.RestartPolicyNever,
 					InitContainers:               initContainers,
 					Containers:                   []corev1.Container{runner},

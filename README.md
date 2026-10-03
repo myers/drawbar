@@ -84,6 +84,34 @@ Controller Pod
 
 The entrypoint binary runs inside the job container, executing each step as a child process. Between steps it reads `$GITHUB_ENV` / `$GITHUB_PATH` / `$GITHUB_OUTPUT` files and propagates state. Step lifecycle events are written to `/shim/state.jsonl` (not parseable from stdout — prevents spoofing by user steps).
 
+## Service Containers
+
+A job's `services:` run as native sidecars in the job pod, so they share its
+network namespace. A step reaches each service two ways:
+
+- by its key as a hostname, as on GitHub when the job runs in `container:`
+  (`postgres:5432` for `services: postgres:`). The pod's `hostAliases` map
+  every key to `127.0.0.1`. A key is lowercased with `-` for `_`
+  (`My_DB` becomes `my-db`); one with a dot, `localhost`, or one that still
+  isn't a hostname gets no name, since it could shadow a real host. The job
+  log warns about each.
+- at `localhost`, as on GitHub when the job runs on the host.
+
+Everything shares one network, so ports work differently than with Docker:
+
+- A service is reached on its **container port**. In `8080:80`, port 80 is
+  open and 8080 is not, and the job log says so. There is no host to publish
+  a port on.
+- Two services can't listen on the same port. Declared ports that clash fail
+  the task before the pod is created, naming both services. A clash on a port
+  nobody declared shows up as a crash-looping sidecar instead, which fails the
+  job once it exceeds `runner.crash_loop_restarts`.
+- `container.ports` is ignored with a warning: the job container's ports are
+  already reachable from the services at `localhost`.
+
+The traffic never leaves the pod, so the job namespace's NetworkPolicy has no
+say in it.
+
 ## BuildKit Sidecar
 
 drawbar has no Docker daemon. For container image builds, use a [BuildKit](https://github.com/moby/buildkit) sidecar:

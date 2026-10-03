@@ -86,7 +86,11 @@ on success: snapshot workspace (optional)  ->  TTL cleanup
   the host (`--privileged`, `--cap-add`, `--network host`, host `-v`, ...)
   with a task failure, and warns in the job log about the rest; `volumes:`
   are emptyDirs (a named one shared across containers), never host paths.
-  Nothing is dropped silently.
+  Nothing is dropped silently. Services share the pod's network: each is
+  reached at `localhost` and by its key as a hostname (`hostAliases` to
+  127.0.0.1, `assignHostnames`; a key with a dot or a reserved name gets
+  none), on its container port; two services declaring one port fail the
+  task (#29).
 - `pkg/k8s/` — `client.go` (in/out-of-cluster client), `builder.go` (the
   canonical `BuildJob` that turns a parsed workflow into a `batchv1.Job`),
   `watcher.go` (pod watch + log stream), `progress.go` (gives up on a job

@@ -377,3 +377,66 @@ func TestRegistryAuthKey(t *testing.T) {
 		assert.Equal(t, want, registryAuthKey(image), image)
 	}
 }
+
+// Each service is reachable by its key as a hostname, as on GitHub when the
+// job runs in a container (#29). A key that isn't a hostname is normalized
+// or left without one, with a warning; localhost keeps working either way.
+func TestConvertServices_Hostnames(t *testing.T) {
+	setup := &containerSetup{}
+	result, err := convertServices(map[string]*model.ContainerSpec{
+		"postgres":     {Image: "postgres"},
+		"My_Cache":     {Image: "redis"},
+		"my-cache":     {Image: "redis"},
+		"db.internal":  {Image: "mysql"},
+		"localhost":    {Image: "alpine"},
+		"ip6-loopback": {Image: "alpine"},
+		"-bad-":        {Image: "alpine"},
+		"web":          {Image: "busybox"},
+		"Web_1":        {Image: "busybox"},
+	}, testEvaluator(nil), corev1.ResourceRequirements{}, setup)
+	require.NoError(t, err)
+
+	hosts := map[string]string{}
+	for _, svc := range result {
+		hosts[svc.Name] = svc.Hostname
+	}
+	assert.Equal(t, map[string]string{
+		"-bad-":        "",
+		"My_Cache":     "", // my-cache is a key as it is, so it wins
+		"db.internal":  "",
+		"ip6-loopback": "",
+		"localhost":    "",
+		"my-cache":     "my-cache",
+		"Web_1":        "web-1",
+		"postgres":     "postgres",
+		"web":          "web",
+	}, hosts)
+
+	all := strings.Join(setup.warnings, "\n")
+	for _, name := range []string{`"Web_1" is reached as "web-1"`, `"My_Cache"`, `"db.internal"`, `"localhost"`, `"ip6-loopback"`, `"-bad-"`} {
+		assert.Contains(t, all, name)
+	}
+	assert.NotContains(t, all, `"postgres"`)
+	assert.NotContains(t, all, `"web"`)
+	assert.NotContains(t, all, `"my-cache" is`)
+}
+
+// Services share the pod's network, so two can't listen on one port: the
+// task fails at once, naming both (#29).
+func TestConvertServices_PortClash(t *testing.T) {
+	_, err := convertServices(map[string]*model.ContainerSpec{
+		"cache": {Image: "redis", Ports: []string{"6379"}},
+		"queue": {Image: "redis", Ports: []string{"16379:6379/tcp"}},
+	}, testEvaluator(nil), corev1.ResourceRequirements{}, &containerSetup{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cache")
+	assert.Contains(t, err.Error(), "queue")
+	assert.Contains(t, err.Error(), "6379")
+
+	// One service listing a port twice is no clash.
+	result, err := convertServices(map[string]*model.ContainerSpec{
+		"web": {Image: "nginx", Ports: []string{"80", "8080:80"}},
+	}, testEvaluator(nil), corev1.ResourceRequirements{}, &containerSetup{})
+	require.NoError(t, err)
+	assert.Equal(t, []int32{80}, result[0].Ports)
+}

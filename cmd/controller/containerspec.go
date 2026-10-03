@@ -6,6 +6,7 @@ import (
 	"math"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -242,7 +243,10 @@ func convertServices(services map[string]*model.ContainerSpec, eval *expressions
 			if host := hostPort(portStr); host != "" && host != strconv.Itoa(int(port)) {
 				setup.warnf("%s.ports: %q is reached on port %d: services share the pod's network, so host port %s is not published", field, portStr, port, host)
 			}
-			svc.Ports = append(svc.Ports, port)
+			// Listing a port twice ("80", "8080:80") still opens it once.
+			if !slices.Contains(svc.Ports, port) {
+				svc.Ports = append(svc.Ports, port)
+			}
 		}
 
 		svc.Mounts, err = convertVolumes(eval, field, field, append(append([]string{}, spec.Volumes...), opts.volumes...), false)
@@ -263,7 +267,76 @@ func convertServices(services map[string]*model.ContainerSpec, eval *expressions
 		}
 		result = append(result, svc)
 	}
+	if err := checkPortClashes(result); err != nil {
+		return nil, err
+	}
+	assignHostnames(result, setup)
 	return result, nil
+}
+
+// checkPortClashes fails a job whose services declare the same port (#29).
+// Services are sidecars sharing the pod's network namespace, so the second
+// to bind a port would crash-loop; better to say so before any pod exists.
+// Ports compare by number: drawbar opens every service port as TCP.
+func checkPortClashes(services []k8s.ServiceSpec) error {
+	owner := map[int32]string{}
+	for _, svc := range services {
+		for _, port := range svc.Ports {
+			if first, ok := owner[port]; ok {
+				return fmt.Errorf("services %s and %s both listen on port %d: services share the job pod's network, so each port can serve one service only", first, svc.Name, port)
+			}
+			owner[port] = svc.Name
+		}
+	}
+	return nil
+}
+
+// hostLabel is a hostname the pod's hostAliases accept: one DNS-1123 label.
+var hostLabel = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+
+// reservedHosts are the names kubelet writes into every pod's /etc/hosts
+// besides the pod's own; a service must not shadow them.
+var reservedHosts = []string{"localhost", "ip6-localhost", "ip6-loopback", "ip6-localnet", "ip6-mcastprefix", "ip6-allnodes", "ip6-allrouters"}
+
+// assignHostnames sets each service's Hostname, the name its key is
+// reached by, as on GitHub when the job runs in a container (#29): the
+// builder maps them to 127.0.0.1, since services share the pod's network.
+// A key that is a hostname as it is keeps it and wins over one normalized
+// to it (lowercased, _ to -). A key with a dot could shadow a real host
+// the job needs (the forge, the cache, a proxy), so it gets none, nor
+// does a reserved name or one no normalization makes a hostname; each
+// such service is reached at localhost only, with a warning.
+func assignHostnames(services []k8s.ServiceSpec, setup *containerSetup) {
+	taken := map[string]bool{}
+	for i := range services {
+		name := services[i].Name
+		if hostLabel.MatchString(name) && !slices.Contains(reservedHosts, name) {
+			services[i].Hostname = name
+			taken[name] = true
+		}
+	}
+	for i := range services {
+		svc := &services[i]
+		if svc.Hostname != "" {
+			continue
+		}
+		field := "services." + svc.Name
+		norm := strings.ReplaceAll(strings.ToLower(svc.Name), "_", "-")
+		switch {
+		case strings.Contains(svc.Name, "."):
+			setup.warnf("%s: %q is not usable as a hostname: a name with a dot could shadow a real host; reach the service at localhost", field, svc.Name)
+		case slices.Contains(reservedHosts, norm):
+			setup.warnf("%s: %q is not usable as a hostname: it would shadow the pod's own %s; reach the service at localhost", field, svc.Name, norm)
+		case !hostLabel.MatchString(norm):
+			setup.warnf("%s: %q is not usable as a hostname (letters, digits and - only, 63 at most, no - at either end); reach the service at localhost", field, svc.Name)
+		case taken[norm]:
+			setup.warnf("%s: %q would be reached as %q, which another service already has; reach the service at localhost", field, svc.Name, norm)
+		default:
+			svc.Hostname = norm
+			taken[norm] = true
+			setup.warnf("%s: %q is reached as %q: hostnames are lowercase, with - for _", field, svc.Name, norm)
+		}
+	}
 }
 
 // hostPort returns the host port of a docker port spec, "" if it has none.

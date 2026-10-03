@@ -873,3 +873,29 @@ func TestBuildManifest_WorkingDirectory(t *testing.T) {
 	assert.Equal(t, "sub/${{ github.sha }}", manifest.Steps[0].WorkingDirectory)
 	assert.Equal(t, "sh -e {0}", manifest.Steps[0].Shell)
 }
+
+// Services are reached by name through hostAliases to the pod's loopback,
+// since they share its network namespace (#29).
+func TestBuildJob_ServiceHostAliases(t *testing.T) {
+	cfg := JobConfig{
+		TaskID:          1,
+		Namespace:       "default",
+		Image:           "node:24-trixie",
+		ControllerImage: "runner:latest",
+		Services: []ServiceSpec{
+			{Name: "postgres", Hostname: "postgres", Image: "postgres:16", Ports: []int32{5432}},
+			{Name: "db.internal", Image: "mysql"},
+			{Name: "My_Cache", Hostname: "my-cache", Image: "redis"},
+		},
+		Steps: []types.StepSpec{{ID: "test", Name: "Test", Script: "echo test"}},
+	}
+	job, err := BuildJob(cfg)
+	require.NoError(t, err)
+	assert.Equal(t, []corev1.HostAlias{{IP: "127.0.0.1", Hostnames: []string{"postgres", "my-cache"}}},
+		job.Spec.Template.Spec.HostAliases)
+
+	cfg.Services = nil
+	job, err = BuildJob(cfg)
+	require.NoError(t, err)
+	assert.Empty(t, job.Spec.Template.Spec.HostAliases)
+}
