@@ -32,7 +32,10 @@ type Reporter struct {
 	logOffset int
 	mu        sync.Mutex
 	interval  time.Duration
-	cancel    context.CancelFunc
+	// stopDaemon stops the periodic flush loop; daemonDone is closed when
+	// it has returned, its last flush included.
+	stopDaemon context.CancelFunc
+	daemonDone chan struct{}
 
 	// currentStep tracks which step is currently active for log routing.
 	currentStep int
@@ -466,10 +469,17 @@ func formatStepLogRanges(steps []*runnerv1.StepState) string {
 	return strings.Join(parts, ",")
 }
 
-// RunDaemon starts periodic flushing in the background.
+// closeTimeout bounds Close's final upload, retries included, so a forge
+// that stops answering can't hold the task handler forever.
+var closeTimeout = 3 * time.Minute
+
+// RunDaemon starts periodic flushing in the background, until ctx ends or
+// Close stops it.
 func (r *Reporter) RunDaemon(ctx context.Context) {
-	ctx, r.cancel = context.WithCancel(ctx)
+	ctx, r.stopDaemon = context.WithCancel(ctx)
+	r.daemonDone = make(chan struct{})
 	go func() {
+		defer close(r.daemonDone)
 		ticker := time.NewTicker(r.interval)
 		defer ticker.Stop()
 		for {
@@ -477,19 +487,38 @@ func (r *Reporter) RunDaemon(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := r.Flush(ctx); err != nil {
-					slog.Warn("reporter flush error", "error", err, "task_id", r.taskID)
+				err := r.Flush(ctx)
+				if err == nil {
+					continue
 				}
+				// Close (or shutdown) cut short a flush in flight. That's
+				// on purpose, not a failure: Close uploads everything
+				// once the loop has stopped (#33).
+				if ctx.Err() != nil {
+					slog.Debug("reporter periodic flush stopped", "error", err, "task_id", r.taskID)
+					return
+				}
+				slog.Warn("reporter flush error", "error", err, "task_id", r.taskID)
 			}
 		}
 	}()
 }
 
-// Close sends the final result with all remaining logs.
+// Close sends the final result with all remaining logs. It first stops the
+// periodic flush and waits for it, so the final upload never overlaps a
+// periodic one; the upload then runs on its own context, which ctx can
+// still cancel, bounded by closeTimeout.
 func (r *Reporter) Close(ctx context.Context, jobResult runnerv1.Result) error {
-	// Stop the daemon to prevent concurrent flushes during the final upload.
-	if r.cancel != nil {
-		r.cancel()
+	ctx, cancel := context.WithTimeout(ctx, closeTimeout)
+	defer cancel()
+
+	if r.stopDaemon != nil {
+		r.stopDaemon()
+		select {
+		case <-r.daemonDone:
+		case <-ctx.Done():
+			return fmt.Errorf("close interrupted waiting for the periodic flush: %w", ctx.Err())
+		}
 	}
 
 	r.mu.Lock()

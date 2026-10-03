@@ -110,7 +110,9 @@ on success: snapshot workspace (optional)  ->  TTL cleanup
   (`::set-output::`, `::add-mask::`, etc.) and masks secrets in logs.
   A run cancelled on the forge comes back in the `UpdateTask` reply and
   closes `Reporter.Cancelled()`; the task handler then deletes the Job
-  and reports CANCELLED (#30).
+  and reports CANCELLED (#30). `Close` stops the periodic flush and waits for it
+  before the final upload, which runs under `closeTimeout`; a periodic flush
+  cut short by `Close` is not logged as an error (#33).
 - `pkg/server/` — Forgejo gRPC client, registration, credential store
   (`FileStore` for local dev, `SecretStore` for in-cluster), poll loop.
 - `pkg/snapshot/` — VolumeSnapshot / PVC-from-snapshot lifecycle for the
