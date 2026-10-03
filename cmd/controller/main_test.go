@@ -451,7 +451,7 @@ func TestBuildArtifactEnv(t *testing.T) {
 func TestBuildAptProxyEnv(t *testing.T) {
 	t.Run("populates HTTP proxy and no_proxy when URL set", func(t *testing.T) {
 		env := make(map[string]string)
-		buildAptProxyEnv(env, "http://apt-cache.gitea.svc:3142")
+		buildAptProxyEnv(env, "http://apt-cache.gitea.svc:3142", nil)
 		assert.Equal(t, "http://apt-cache.gitea.svc:3142", env["http_proxy"])
 		assert.Equal(t, "http://apt-cache.gitea.svc:3142", env["HTTP_PROXY"])
 		// HTTPS deliberately NOT proxied — apt-cacher-ng can't MITM TLS.
@@ -469,9 +469,18 @@ func TestBuildAptProxyEnv(t *testing.T) {
 		assert.Equal(t, expectedNoProxy, env["NO_PROXY"])
 	})
 
+	// Services' hostnames resolve to the pod's loopback; through the proxy
+	// they would reach nothing (#29).
+	t.Run("service hostnames bypass the proxy", func(t *testing.T) {
+		env := make(map[string]string)
+		buildAptProxyEnv(env, "http://apt-cache.gitea.svc:3142", []string{"web", "my-db"})
+		assert.True(t, strings.HasSuffix(env["no_proxy"], ",.crates.io,web,my-db"), env["no_proxy"])
+		assert.Equal(t, env["no_proxy"], env["NO_PROXY"])
+	})
+
 	t.Run("noop when URL empty", func(t *testing.T) {
 		env := map[string]string{"existing": "stay"}
-		buildAptProxyEnv(env, "")
+		buildAptProxyEnv(env, "", []string{"web"})
 		assert.Equal(t, "stay", env["existing"])
 		assert.NotContains(t, env, "http_proxy")
 		assert.NotContains(t, env, "HTTP_PROXY")

@@ -1089,7 +1089,13 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 
 		// Apt-cacher-ng pass-through proxy. Only HTTP — apt-cacher-ng cannot
 		// MITM TLS, so HTTPS stays direct.
-		buildAptProxyEnv(baseEnv, cfg.AptProxyURL)
+		var serviceHosts []string
+		for _, svc := range services {
+			if svc.Hostname != "" {
+				serviceHosts = append(serviceHosts, svc.Hostname)
+			}
+		}
+		buildAptProxyEnv(baseEnv, cfg.AptProxyURL, serviceHosts)
 		if cfg.AptProxyURL != "" {
 			slog.Info("apt proxy injected", "url", cfg.AptProxyURL)
 		}
@@ -1623,7 +1629,11 @@ func buildArtifactEnv(env map[string]string, serverURL, gitCloneURL string) {
 // apt-cacher-ng cannot MITM TLS. no_proxy uses leading-dot suffix form so
 // subdomains match (e.g. .githubusercontent.com covers raw, codeload, and
 // objects hosts that actions/cache uses).
-func buildAptProxyEnv(env map[string]string, aptProxyURL string) {
+//
+// serviceHosts are the job's service hostnames (#29): they resolve to the
+// pod's loopback, which the proxy can't reach, so they bypass it like
+// localhost does.
+func buildAptProxyEnv(env map[string]string, aptProxyURL string, serviceHosts []string) {
 	if aptProxyURL == "" {
 		return
 	}
@@ -1635,6 +1645,9 @@ func buildAptProxyEnv(env map[string]string, aptProxyURL string) {
 		".docker.io,.docker.com," +
 		".ghcr.io," +
 		".crates.io"
+	for _, h := range serviceHosts {
+		noProxy += "," + h
+	}
 	env["no_proxy"] = noProxy
 	env["NO_PROXY"] = noProxy
 }

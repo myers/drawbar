@@ -94,7 +94,8 @@ network namespace. A step reaches each service two ways:
   every key to `127.0.0.1`. A key is lowercased with `-` for `_`
   (`My_DB` becomes `my-db`); one with a dot, `localhost`, or one that still
   isn't a hostname gets no name, since it could shadow a real host. The job
-  log warns about each.
+  log warns about each. With an apt proxy configured, the names are in
+  `no_proxy`, so HTTP to a service doesn't go through the proxy.
 - at `localhost`, as on GitHub when the job runs on the host.
 
 Everything shares one network, so ports work differently than with Docker:
