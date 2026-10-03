@@ -112,6 +112,32 @@ func TestProgress_CrashLoopingServiceFailsAfterRestarts(t *testing.T) {
 	assert.Contains(t, s.Error(), "exit code 1")
 }
 
+// Between restarts the kubelet leaves a crash-looping native sidecar
+// Terminated, not Waiting in CrashLoopBackOff (seen live on gir, #28).
+func TestProgress_CrashLoopingSidecarLeftTerminated(t *testing.T) {
+	p := newProgressWatch(testPolicy, nil)
+	svc := func(restarts int32) *corev1.Pod {
+		cs := corev1.ContainerStatus{Name: "svc-crash", RestartCount: restarts, State: corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}}
+		return pendingPod([]corev1.ContainerStatus{cs}, nil)
+	}
+	now := time.Now()
+	assert.Nil(t, p.check(svc(2), now))
+	s := p.check(svc(3), now)
+	require.NotNil(t, s)
+	assert.True(t, s.crashLoop)
+	assert.Contains(t, s.Error(), "svc-crash")
+	assert.Contains(t, s.Error(), "exit code 1")
+}
+
+// A sidecar that restarted but is running again is not stuck.
+func TestProgress_RestartedButRunningIsFine(t *testing.T) {
+	p := newProgressWatch(testPolicy, nil)
+	cs := corev1.ContainerStatus{Name: "svc-db", RestartCount: 5, State: corev1.ContainerState{
+		Running: &corev1.ContainerStateRunning{}}}
+	assert.Nil(t, p.check(pendingPod([]corev1.ContainerStatus{cs}, nil), time.Now()))
+}
+
 func unschedulablePod(msg string) *corev1.Pod {
 	pod := pendingPod(nil, nil)
 	pod.Status.Conditions = []corev1.PodCondition{{

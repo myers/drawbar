@@ -141,6 +141,9 @@ func (p *progressWatch) checkContainer(cs corev1.ContainerStatus, now time.Time)
 	if w == nil || !pullWaitingReasons[w.Reason] {
 		delete(p.pullFailingSince, cs.Name)
 	}
+	if s := p.crashLoop(cs); s != nil {
+		return s
+	}
 	if w == nil {
 		return nil
 	}
@@ -158,20 +161,36 @@ func (p *progressWatch) checkContainer(cs corev1.ContainerStatus, now time.Time)
 		}
 		p.notice("pull/"+cs.Name, fmt.Sprintf("pulling the image of container %s is failing (%s: %s); giving up after %s",
 			cs.Name, w.Reason, strings.TrimSpace(w.Message), p.cfg.ImagePullTimeout))
-	case w.Reason == "CrashLoopBackOff" && cs.RestartCount >= p.cfg.CrashLoopRestarts:
-		s := &stuckPod{container: cs.Name, crashLoop: true,
-			reason: fmt.Sprintf("CrashLoopBackOff (restarted %d times", cs.RestartCount)}
-		if t := cs.LastTerminationState.Terminated; t != nil {
-			s.reason += fmt.Sprintf("; last exit code %d", t.ExitCode)
-			if t.Reason != "" {
-				s.reason += " " + t.Reason
-			}
-			s.message = t.Message
-		}
-		s.reason += ")"
-		return s
 	}
 	return nil
+}
+
+// crashLoop reports a container that has restarted CrashLoopRestarts times
+// and isn't running. Only native sidecars (services, state-agent) restart
+// in a job pod. Between restarts the kubelet leaves such a sidecar
+// Terminated rather than Waiting in CrashLoopBackOff, so both count.
+func (p *progressWatch) crashLoop(cs corev1.ContainerStatus) *stuckPod {
+	if cs.RestartCount < p.cfg.CrashLoopRestarts || cs.State.Running != nil {
+		return nil
+	}
+	last := cs.State.Terminated
+	if last == nil {
+		if cs.State.Waiting == nil || cs.State.Waiting.Reason != "CrashLoopBackOff" {
+			return nil
+		}
+		last = cs.LastTerminationState.Terminated
+	}
+	s := &stuckPod{container: cs.Name, crashLoop: true,
+		reason: fmt.Sprintf("crash-looping (restarted %d times", cs.RestartCount)}
+	if last != nil {
+		s.reason += fmt.Sprintf("; last exit code %d", last.ExitCode)
+		if last.Reason != "" {
+			s.reason += " " + last.Reason
+		}
+		s.message = last.Message
+	}
+	s.reason += ")"
+	return s
 }
 
 // stuckError formats s for the job log, with a crash-looping container's
