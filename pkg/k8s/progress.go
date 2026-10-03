@@ -49,6 +49,9 @@ type stuckPod struct {
 	reason    string
 	message   string
 	crashLoop bool // container restarted CrashLoopRestarts times
+	// terminated: the crash-looping container's current instance is the
+	// one that failed (left Terminated), not the previous one.
+	terminated bool
 }
 
 func (s *stuckPod) Error() string {
@@ -180,7 +183,7 @@ func (p *progressWatch) crashLoop(cs corev1.ContainerStatus) *stuckPod {
 		}
 		last = cs.LastTerminationState.Terminated
 	}
-	s := &stuckPod{container: cs.Name, crashLoop: true,
+	s := &stuckPod{container: cs.Name, crashLoop: true, terminated: cs.State.Terminated != nil,
 		reason: fmt.Sprintf("crash-looping (restarted %d times", cs.RestartCount)}
 	if last != nil {
 		s.reason += fmt.Sprintf("; last exit code %d", last.ExitCode)
@@ -198,9 +201,7 @@ func (p *progressWatch) crashLoop(cs corev1.ContainerStatus) *stuckPod {
 func stuckError(ctx context.Context, client kubernetes.Interface, namespace, podName string, s *stuckPod) error {
 	msg := s.Error()
 	if s.crashLoop {
-		if tail := fetchPreviousLogTail(ctx, client, namespace, podName, s.container, 1024); tail != "" {
-			msg += "\nlast log lines:\n" + tail
-		}
+		msg += "\nlast log lines:\n" + lastLogTail(ctx, client, namespace, podName, s.container, s.terminated, 1024)
 	}
 	return fmt.Errorf("job pod can't make progress: %s", msg)
 }

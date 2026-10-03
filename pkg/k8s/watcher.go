@@ -511,9 +511,7 @@ func formatPodFailure(ctx context.Context, client kubernetes.Interface, namespac
 		if cs.message != "" {
 			summary += ": " + truncate(strings.TrimSpace(cs.message), 1024)
 		}
-		if tail := fetchPreviousLogTail(ctx, client, namespace, pod.Name, cs.name, 1024); tail != "" {
-			summary += "\nlast log lines:\n" + tail
-		}
+		summary += "\nlast log lines:\n" + lastLogTail(ctx, client, namespace, pod.Name, cs.name, cs.current, 1024)
 		return summary
 	}
 	if pod.Status.Reason != "" {
@@ -527,6 +525,7 @@ type failingContainer struct {
 	exitCode int32
 	reason   string
 	message  string
+	current  bool // the failed instance is the current one, not the previous
 }
 
 // findFailingContainer returns the first init or main container that
@@ -536,10 +535,10 @@ func findFailingContainer(pod *corev1.Pod) (*failingContainer, string) {
 	pick := func(statuses []corev1.ContainerStatus) *failingContainer {
 		for _, cs := range statuses {
 			if t := cs.State.Terminated; t != nil && t.ExitCode != 0 {
-				return &failingContainer{cs.Name, t.ExitCode, t.Reason, t.Message}
+				return &failingContainer{cs.Name, t.ExitCode, t.Reason, t.Message, true}
 			}
 			if t := cs.LastTerminationState.Terminated; t != nil && t.ExitCode != 0 {
-				return &failingContainer{cs.Name, t.ExitCode, t.Reason, t.Message}
+				return &failingContainer{cs.Name, t.ExitCode, t.Reason, t.Message, false}
 			}
 		}
 		return nil
@@ -553,29 +552,83 @@ func findFailingContainer(pod *corev1.Pod) (*failingContainer, string) {
 	return nil, ""
 }
 
-// fetchPreviousLogTail returns up to maxBytes of the named container's
-// previous-instance logs, indented for readability. Best effort: any error
-// (no previous instance, fake client, RBAC) returns "" silently — diagnostics
+// lastLogTail returns up to maxBytes of a failed container's last log
+// lines, indented for readability, or a "(no logs: <reason>)" line saying
+// why there are none (#32). failedIsCurrent says the failed instance is the
+// container's current one (State.Terminated); otherwise it restarted, and
+// the one that failed is the previous instance. Best effort: diagnostics
 // shouldn't block error reporting.
-func fetchPreviousLogTail(ctx context.Context, client kubernetes.Interface, namespace, pod, container string, maxBytes int64) string {
-	stream, err := client.CoreV1().Pods(namespace).GetLogs(pod, &corev1.PodLogOptions{
-		Container:  container,
-		Previous:   true,
-		LimitBytes: &maxBytes,
-	}).Stream(ctx)
-	if err != nil {
+func lastLogTail(ctx context.Context, client kubernetes.Interface, namespace, pod, container string, failedIsCurrent bool, maxBytes int64) string {
+	fetch := func(previous bool) (string, error) {
+		stream, err := client.CoreV1().Pods(namespace).GetLogs(pod, &corev1.PodLogOptions{
+			Container:  container,
+			Previous:   previous,
+			LimitBytes: &maxBytes,
+		}).Stream(ctx)
+		if err != nil {
+			return "", err
+		}
+		defer stream.Close()
+		buf, err := io.ReadAll(stream)
+		return string(buf), err
+	}
+	return lastLogLines(fetch, failedIsCurrent)
+}
+
+// lastLogLines reads the failed instance's log through fetch, then the
+// other instance's when the first can't be read. A read that works but is
+// empty is the answer: the other instance is not the one that failed.
+func lastLogLines(fetch func(previous bool) (string, error), failedIsCurrent bool) string {
+	order := []bool{true, false}
+	if failedIsCurrent {
+		order = []bool{false, true}
+	}
+	var reasons []string
+	for _, previous := range order {
+		instance := "current instance"
+		if previous {
+			instance = "previous instance"
+		}
+		body, err := fetch(previous)
+		switch {
+		case err != nil:
+			reasons = append(reasons, instance+": "+truncate(strings.Join(strings.Fields(err.Error()), " "), 300))
+		case kubeletLogError(body) != "":
+			reasons = append(reasons, fmt.Sprintf("%s: the kubelet has no log for it (%s)", instance, kubeletLogError(body)))
+		case strings.TrimSpace(body) == "":
+			return "  (no logs: the container printed nothing)"
+		default:
+			lines := strings.Split(strings.TrimRight(body, "\n"), "\n")
+			for i, line := range lines {
+				lines[i] = "  " + line
+			}
+			return strings.Join(lines, "\n")
+		}
+	}
+	return "  (no logs: " + strings.Join(reasons, "; ") + ")"
+}
+
+// kubeletLogErrorPrefixes start the errors the kubelet writes into a log
+// response's 200 body, as if the container had printed them, when it can't
+// read an instance's log (such as one rotated away after a restart).
+var kubeletLogErrorPrefixes = []string{
+	"unable to retrieve container logs for ",
+	"failed to try resolving symlinks in path ",
+}
+
+// kubeletLogError returns body's kubelet error when body is only that
+// error, else "".
+func kubeletLogError(body string) string {
+	body = strings.TrimSpace(body)
+	if strings.Contains(body, "\n") {
 		return ""
 	}
-	defer stream.Close()
-	buf, err := io.ReadAll(stream)
-	if err != nil || len(buf) == 0 {
-		return ""
+	for _, prefix := range kubeletLogErrorPrefixes {
+		if strings.HasPrefix(body, prefix) {
+			return truncate(body, 300)
+		}
 	}
-	lines := strings.Split(strings.TrimRight(string(buf), "\n"), "\n")
-	for i, line := range lines {
-		lines[i] = "  " + line
-	}
-	return strings.Join(lines, "\n")
+	return ""
 }
 
 func truncate(s string, max int) string {

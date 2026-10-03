@@ -98,7 +98,11 @@ on success: snapshot workspace (optional)  ->  TTL cleanup
   `runner.image_pull_timeout`, a container crash-looping past
   `runner.crash_loop_restarts`, create/start errors at once, unschedulable
   or podless past `runner.unschedulable_timeout`; the handler then deletes
-  the Job as for a cancelled run, #28).
+  the Job as for a cancelled run, #28). A failing container's report carries
+  its failed instance's last log lines (`lastLogTail`: the previous instance
+  after a restart, else the current one), or `(no logs: <reason>)`; the
+  kubelet's own "unable to retrieve container logs" body is never shown as
+  output (#32).
 - `pkg/labels/` — parsing of `runs-on` label specs like
   `ubuntu-latest:docker://node:24-trixie`.
 - `pkg/reporter/` — batches log rows + step state and pushes them to the
