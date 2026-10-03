@@ -824,3 +824,80 @@ func TestFormatStepLogRanges(t *testing.T) {
 	}
 	assert.Equal(t, "0=3+55,1=0+0,2=58+2", formatStepLogRanges(steps))
 }
+
+// A multi-line message drawbar writes itself (a watch error with the pod's
+// last log lines) becomes one row per line: the forge stores a row per line
+// and would show a newline inside one as a literal \n (#34). The rows share
+// the message's time and step, and the step's range covers them all.
+func TestReporter_AddLog_SplitsMultiLineMessage(t *testing.T) {
+	mc := newMockClient()
+	rep := New(mc, 1, 2, time.Hour)
+
+	rep.StartStep(0)
+	rep.AddLog("before")
+	rep.AddLog("Job execution error: crash-looping\nlast log lines:\n  LINE-ONE\n  LINE-TWO")
+	rep.StartStep(1)
+	rep.AddLog("after")
+
+	require.NoError(t, rep.Flush(context.Background()))
+
+	rows := mc.getLogCalls()[0].Rows
+	var got []string
+	for _, r := range rows {
+		got = append(got, r.Content)
+	}
+	assert.Equal(t, []string{
+		"before",
+		"Job execution error: crash-looping",
+		"last log lines:",
+		"  LINE-ONE",
+		"  LINE-TWO",
+		"after",
+	}, got)
+	for _, r := range rows[2:5] {
+		assert.Equal(t, rows[1].Time.AsTime(), r.Time.AsTime(), "one message, one time")
+	}
+
+	steps := mc.getTaskCalls()[0].State.Steps
+	assert.Equal(t, [2]int64{0, 5}, [2]int64{steps[0].LogIndex, steps[0].LogLength})
+	assert.Equal(t, [2]int64{5, 1}, [2]int64{steps[1].LogIndex, steps[1].LogLength})
+}
+
+// CRLF line ends split too, and a trailing line end doesn't add
+// an empty row.
+func TestReporter_AddLog_LineEnds(t *testing.T) {
+	mc := newMockClient()
+	rep := New(mc, 1, 1, time.Hour)
+
+	rep.AddLog("a\r\nb\r\n")
+	rep.AddLog("c\n")
+	rep.AddLog("d\n\ne")
+	rep.AddLog("")
+
+	require.NoError(t, rep.Flush(context.Background()))
+
+	var got []string
+	for _, r := range mc.getLogCalls()[0].Rows {
+		got = append(got, r.Content)
+	}
+	assert.Equal(t, []string{"a", "b", "c", "d", "", "e", ""}, got)
+}
+
+// Every row of a split message is masked, and so is a secret whose lines the
+// split puts on different rows.
+func TestReporter_AddLog_MultiLineMasked(t *testing.T) {
+	mc := newMockClient()
+	rep := New(mc, 1, 1, time.Hour)
+	rep.SetSecrets([]string{"super-secret-value", "first-half-line\nsecond-half-line"})
+
+	rep.StartStep(0)
+	rep.AddLog("error:\nlast log lines:\n  token=super-secret-value\n  first-half-line\nsecond-half-line")
+
+	require.NoError(t, rep.Flush(context.Background()))
+
+	var got []string
+	for _, r := range mc.getLogCalls()[0].Rows {
+		got = append(got, r.Content)
+	}
+	assert.Equal(t, []string{"error:", "last log lines:", "  token=***", "  ***"}, got)
+}

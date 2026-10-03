@@ -132,9 +132,10 @@ func (r *Reporter) Mask(s string) string {
 	return r.masker.mask(s)
 }
 
-// AddLog appends a log row, stamped now, to the step running according to
-// the state events seen so far. It is for the controller's own messages and
-// for lines the entrypoint didn't tag; tagged lines go through AddStepLog.
+// AddLog appends content, stamped now, to the step running according to the
+// state events seen so far, one row per line. It is for the controller's own
+// messages and for lines the entrypoint didn't tag; tagged lines go through
+// AddStepLog.
 func (r *Reporter) AddLog(content string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -154,12 +155,30 @@ func (r *Reporter) AddStepLog(stepIdx int, at time.Time, content string) {
 	r.addRowLocked(stepIdx, at, content)
 }
 
-// addRowLocked masks content and appends it as a row of stepIdx. A step's
-// range runs from its first row to its last.
+// addRowLocked masks content and appends it to stepIdx as one row per line,
+// all stamped at. The forge stores a row per line and shows a newline inside
+// one as a literal \n, and drawbar's own messages can span lines (a watch
+// error with the pod's last log lines, #34). Lines end at \n, with a \r
+// before it dropped, and a final line end adds no empty row. The whole
+// message is masked before it is split, so a multi-line secret is hidden
+// even where its lines land on different rows. A step's range runs from its
+// first row to its last.
 func (r *Reporter) addRowLocked(stepIdx int, at time.Time, content string) {
+	masked := r.masker.mask(content)
+	if !strings.Contains(masked, "\n") {
+		r.appendRowLocked(stepIdx, at, masked)
+		return
+	}
+	for line := range strings.SplitSeq(strings.TrimSuffix(masked, "\n"), "\n") {
+		r.appendRowLocked(stepIdx, at, strings.TrimSuffix(line, "\r"))
+	}
+}
+
+// appendRowLocked appends one masked line as a row of stepIdx.
+func (r *Reporter) appendRowLocked(stepIdx int, at time.Time, line string) {
 	r.logRows = append(r.logRows, &runnerv1.LogRow{
 		Time:    timestamppb.New(at),
-		Content: r.masker.mask(content),
+		Content: line,
 	})
 
 	if stepIdx < 0 || stepIdx >= len(r.state.Steps) {
