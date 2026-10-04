@@ -119,6 +119,9 @@ on success: snapshot workspace (optional)  ->  TTL cleanup
   ZFS-backed workspace cache. GC by retention.
 - `pkg/types/` — shared step/manifest types crossing the
   controller/entrypoint boundary (serialized as JSON in `manifest.json`).
+  `StepDisplayName` names every step and composite part in the job log by
+  GitHub's fallback (`name:`, `Run <uses>`, `Run <first script line>`, id,
+  `Step N`), from the raw template so a secret never becomes a name (#25).
 - `pkg/version/` — version + git commit, set via ldflags.
 - `pkg/workflow/` — minimal wrapper around `act/model.ReadWorkflow` that
   enforces "exactly one job per task" (Forgejo pre-selects the job), and

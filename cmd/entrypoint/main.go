@@ -169,12 +169,12 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		if step.If != "" {
 			shouldRun, err := exprs.condition(step.If, jobEnv)
 			if err != nil {
-				fmt.Fprintf(stderr(), "warning: failed to evaluate if condition for step %d (%s): %v\n", i, step.Name, err)
+				fmt.Fprintf(stderr(), "warning: failed to evaluate if condition for %s: %v\n", lowerLabel(i, step), err)
 				shouldRun = false
 			}
 			if !shouldRun {
 				writeState(stateFile, stepEvent("skip", i, step, 0))
-				fmt.Fprintf(stderr(), "Step %d (%s) skipped (condition: %s)\n", i, step.Name, step.If)
+				fmt.Fprintf(stderr(), "%s skipped (condition: %s)\n", stepLabel(i, step), step.If)
 				continue
 			}
 		}
@@ -195,7 +195,7 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		// the step; a composite part whose own if: is false does nothing.
 		in, exprErr := exprs.prepare(step, jobEnv)
 		if exprErr == nil && in.partSkip {
-			fmt.Fprintf(stderr(), "Step %d (%s) skipped (condition: %s)\n", i, step.Name, in.skipIf)
+			fmt.Fprintf(stderr(), "%s skipped (condition: %s)\n", stepLabel(i, step), in.skipIf)
 			stepResults[step.ID] = StepResult{Outputs: map[string]string{}}
 			writeState(stateFile, stepEvent("end", i, step, 0))
 			continue
@@ -249,11 +249,11 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		run.Command, run.With = in.command, in.with
 		switch {
 		case exprErr != nil:
-			fmt.Fprintf(stderr(), "error: step %d (%s): evaluating expressions: %v\n", i, step.Name, exprErr)
+			fmt.Fprintf(stderr(), "error: %s: evaluating expressions: %v\n", lowerLabel(i, step), exprErr)
 			exitCode = 1
 		case in.workDir != "" && step.LocalAction == "":
 			if err := checkWorkDir(in.workDir); err != nil {
-				fmt.Fprintf(stderr(), "error: step %d (%s): %v\n", i, step.Name, err)
+				fmt.Fprintf(stderr(), "error: %s: %v\n", lowerLabel(i, step), err)
 				exitCode = 1
 				break
 			}
@@ -300,7 +300,7 @@ func runEntrypoint(manifestPath, workDir string) bool {
 
 		// Record the result for later steps' steps.* and failure().
 		if err := exprs.record(step, exitCode, outputs, mergeMaps(exprs.jobEnv, accumulatedEnv)); err != nil {
-			fmt.Fprintf(stderr(), "error: step %d (%s): %v\n", i, step.Name, err)
+			fmt.Fprintf(stderr(), "error: %s: %v\n", lowerLabel(i, step), err)
 			if exitCode == 0 {
 				exitCode = 1
 				stepResults[step.ID] = StepResult{ExitCode: exitCode, Outputs: outputs}
@@ -314,9 +314,9 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		// Say why the step failed, then end it: the message is the step's.
 		if exitCode != 0 {
 			if step.ContinueOnError {
-				fmt.Fprintf(stderr(), "Step %d (%s) failed with exit code %d (continue-on-error)\n", i, step.Name, exitCode)
+				fmt.Fprintf(stderr(), "%s failed with exit code %d (continue-on-error)\n", stepLabel(i, step), exitCode)
 			} else {
-				fmt.Fprintf(stderr(), "Step %d (%s) failed with exit code %d\n", i, step.Name, exitCode)
+				fmt.Fprintf(stderr(), "%s failed with exit code %d\n", stepLabel(i, step), exitCode)
 			}
 		}
 		writeState(stateFile, stepEvent("end", i, step, exitCode))
@@ -357,6 +357,20 @@ func stepEvent(kind string, i int, step StepDef, exitCode int) StateEvent {
 		Report:   step.Report,
 		Partial:  step.Partial,
 	}
+}
+
+// stepLabel names manifest step i in the job log: "Step <i> (<name>)", or
+// "Step <i>" for a step without a name, never with empty parentheses (#25).
+func stepLabel(i int, step StepDef) string {
+	if step.Name == "" {
+		return fmt.Sprintf("Step %d", i)
+	}
+	return fmt.Sprintf("Step %d (%s)", i, step.Name)
+}
+
+// lowerLabel is stepLabel inside a sentence.
+func lowerLabel(i int, step StepDef) string {
+	return "s" + stepLabel(i, step)[1:]
 }
 
 // reportIndex is the forge step manifest step i reports against.

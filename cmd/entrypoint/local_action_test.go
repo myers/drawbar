@@ -181,3 +181,34 @@ func TestRunEntrypoint_LocalNodePostUnscheduled(t *testing.T) {
 	assert.False(t, ok)
 	assert.True(t, strings.Contains(stderr, "post: script"), stderr)
 }
+
+// A local composite's unnamed parts are logged under GitHub's fallback
+// names, never an empty one; a manifest step without a name is logged by
+// its number alone (#25).
+func TestRunEntrypoint_UnnamedPartsAndSteps(t *testing.T) {
+	_, _, stderr, ok := runLocalManifest(t,
+		map[string]string{"act": `
+runs:
+  using: composite
+  steps:
+    - if: failure()
+      shell: sh
+      run: |
+
+        echo skipped ${{ inputs.x }}
+        echo more
+    - id: later
+      if: failure()
+      shell: sh
+      run: "  "
+`},
+		[]types.ManifestStep{
+			{ID: "s", Name: "Run ./act", LocalAction: "act"},
+			{ID: "t", If: "false", Command: "true"},
+		})
+	require.True(t, ok, stderr)
+	assert.Contains(t, stderr, "./act: step Run echo skipped ${{ inputs.x }} skipped")
+	assert.Contains(t, stderr, "./act: step later skipped")
+	assert.Contains(t, stderr, "Step 1 skipped (condition: false)")
+	assert.NotContains(t, stderr, "()")
+}

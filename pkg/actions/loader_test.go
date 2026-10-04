@@ -378,3 +378,39 @@ func TestLocalActionPath(t *testing.T) {
 	_, ok, _ = LocalActionPath("actions/checkout@v4")
 	assert.False(t, ok)
 }
+
+// A composite's unnamed parts get GitHub's fallback names, never an empty
+// one (#25).
+func TestToStepSpecs_CompositeUnnamedParts(t *testing.T) {
+	action, err := ReadAction(strings.NewReader(`
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      run: |
+
+        echo first ${{ inputs.x }}
+        echo second
+    - id: prep
+      shell: sh
+      run: "  "
+    - uses: ./.github/actions/hello
+    - name: Named
+      shell: sh
+      run: echo named
+`))
+	require.NoError(t, err)
+	m := &ActionMeta{Ref: &ActionRef{Org: "o", Repo: "c", Ref: "v1"}, Dir: "o-c-v1", Action: action}
+	specs, err := m.ToStepSpecs(nil, nil, nil)
+	require.NoError(t, err)
+	var names []string
+	for _, s := range specs {
+		names = append(names, s.Name)
+	}
+	assert.Equal(t, []string{
+		"Run echo first ${{ inputs.x }}",
+		"prep",
+		"Run ./.github/actions/hello",
+		"Named",
+	}, names)
+}

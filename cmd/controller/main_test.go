@@ -34,28 +34,6 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 )
 
-func TestTruncate(t *testing.T) {
-	tests := []struct {
-		name string
-		s    string
-		n    int
-		want string
-	}{
-		{"short", "hello", 10, "hello"},
-		{"exact", "hello", 5, "hello"},
-		{"long", "hello world", 5, "hello..."},
-		{"empty", "", 5, ""},
-		{"unicode", "こんにちは世界", 3, "こんに..."},
-		{"zero", "hello", 0, "..."},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := truncate(tt.s, tt.n)
-			assert.Equal(t, tt.want, got)
-		})
-	}
-}
-
 func TestCleanupOrphanedJobs(t *testing.T) {
 	ctx := context.Background()
 	ns := "test-ns"

@@ -332,3 +332,46 @@ jobs:
 	assert.Equal(t, "", ws[2].Specs[1].Shell, "a composite part doesn't take defaults.run")
 	assert.Equal(t, "", ws[2].Specs[1].WorkingDirectory)
 }
+
+// Every spec is shown under a name: a step's name:, else GitHub's
+// fallback from its uses:, run: or id:, with its pre and post stages as
+// "Pre <name>" and "Post <name>" (#25).
+func TestExpandWorkflowSteps_DisplayNames(t *testing.T) {
+	wf, err := model.ReadWorkflow(strings.NewReader(`
+on: push
+jobs:
+  j:
+    runs-on: x
+    steps:
+      - uses: test/prepost@v1
+      - name: Plain
+        uses: test/plain@v1
+      - run: |
+
+          echo ${{ secrets.X }} first
+          echo second
+      - uses: ./.github/actions/hello
+      - name: Hello
+        uses: ./.github/actions/hello
+      - uses: test/composite@v1
+`))
+	require.NoError(t, err)
+	ws, _, err := expandWorkflowSteps(wf.GetJob("j").Steps, model.RunDefaults{}, fakeActions, nil)
+	require.NoError(t, err)
+	var names []string
+	for _, spec := range orderStepPhases(ws) {
+		names = append(names, spec.Name)
+	}
+	assert.Equal(t, []string{
+		"Pre Run test/prepost@v1",
+		"Run test/prepost@v1",
+		"Plain",
+		"Run echo ${{ secrets.X }} first",
+		"Run ./.github/actions/hello",
+		"Hello",
+		"one", "two",
+		"Post Hello",
+		"Post Run ./.github/actions/hello",
+		"Post Run test/prepost@v1",
+	}, names)
+}

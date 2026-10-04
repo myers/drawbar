@@ -1792,11 +1792,3 @@ func parseTimeoutMinutes(s string) float64 {
 	}
 	return v
 }
-
-func truncate(s string, n int) string {
-	runes := []rune(s)
-	if len(runes) <= n {
-		return s
-	}
-	return string(runes[:n]) + "..."
-}

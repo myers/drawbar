@@ -42,6 +42,8 @@ func expandWorkflowSteps(steps []*model.Step, defaults model.RunDefaults, load a
 		// if: is passed through raw for runtime evaluation by the
 		// entrypoint (supports failure()/always()/steps.*).
 		out[workflowIdx] = workflowStep{ID: stepID, If: step.If.Value}
+		// Named from the raw template: a secret never becomes a name (#25).
+		name := types.StepDisplayName(step.Name, step.Uses, step.Run, step.ID, workflowIdx+1)
 
 		timeout := parseTimeoutMinutes(step.TimeoutMinutes)
 		continueOnError := strings.EqualFold(step.RawContinueOnError, "true")
@@ -51,10 +53,6 @@ func expandWorkflowSteps(steps []*model.Step, defaults model.RunDefaults, load a
 		// step runs, when steps.*, env.* (GITHUB_ENV) and job.* are known.
 		// The controller evaluating them saw none of those (#21).
 		if step.Run != "" {
-			name := step.Name
-			if name == "" {
-				name = fmt.Sprintf("Run %s", truncate(step.Run, 40))
-			}
 			shell, workDir := step.Shell, step.WorkingDirectory
 			if shell == "" {
 				shell = defaults.Shell
@@ -89,10 +87,6 @@ func expandWorkflowSteps(steps []*model.Step, defaults model.RunDefaults, load a
 		if dir, ok, err := actions.LocalActionPath(step.Uses); ok || err != nil {
 			if err != nil {
 				return nil, nil, err
-			}
-			name := step.Name
-			if name == "" {
-				name = step.Uses
 			}
 			with, env := step.With, step.GetEnv()
 			out[workflowIdx].Specs = []types.StepSpec{{
@@ -141,7 +135,7 @@ func expandWorkflowSteps(steps []*model.Step, defaults model.RunDefaults, load a
 				f.StepID = stepID
 			}
 			out[workflowIdx].Specs = append(out[workflowIdx].Specs, types.StepSpec{
-				Name:  as.Name,
+				Name:  specName(as, name),
 				Stage: as.Stage,
 				Shell: as.Shell,
 				// A composite's run: part's own working-directory.
@@ -168,6 +162,16 @@ func expandWorkflowSteps(steps []*model.Step, defaults model.RunDefaults, load a
 		}
 	}
 	return out, toFetch, nil
+}
+
+// specName is the name an action's spec is shown under: a stage of the
+// action itself takes the workflow step's name, and a composite's part
+// keeps the part's own.
+func specName(as types.StepSpec, stepName string) string {
+	if as.Frame != nil {
+		return as.Name
+	}
+	return types.StageDisplayName(as.Stage, stepName)
 }
 
 // orderStepPhases takes one workflowStep per workflow step, in workflow order,

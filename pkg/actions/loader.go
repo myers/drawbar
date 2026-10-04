@@ -577,10 +577,12 @@ func (m *ActionMeta) compositeStepSpecs(stepWith map[string]string, stepEnv map[
 		if partID == "" {
 			partID = fmt.Sprintf("__%d", i)
 		}
+		// Named from the raw template: a secret never becomes a name (#25).
+		name := types.StepDisplayName(step.Name, step.Uses, step.Run, step.ID, i+1)
 		var part []types.StepSpec
 		if step.Run != "" {
 			part = []types.StepSpec{{
-				Name:  step.Name,
+				Name:  name,
 				Shell: step.Shell,
 				// Relative to the workspace, raw: the entrypoint evaluates
 				// it in the composite's scope (#23).
@@ -597,10 +599,6 @@ func (m *ActionMeta) compositeStepSpecs(stepWith map[string]string, stepEnv map[
 			if dir, ok, err := LocalActionPath(step.Uses); ok || err != nil {
 				if err != nil {
 					return nil, fmt.Errorf("in %s: %w", m.Ref.String(), err)
-				}
-				name := step.Name
-				if name == "" {
-					name = step.Uses
 				}
 				part = []types.StepSpec{{
 					Name:        name,
@@ -643,7 +641,9 @@ func (m *ActionMeta) compositeStepSpecs(stepWith map[string]string, stepEnv map[
 			sp := &part[j]
 			if sp.Frame == nil {
 				// A part of this composite (or a stage of a nested node
-				// action): evaluated in this composite's scope.
+				// action): evaluated in this composite's scope, and shown
+				// under the part's name.
+				sp.Name = types.StageDisplayName(sp.Stage, name)
 				sp.Frame = frame
 				sp.FrameStepID = partID
 				if sp.Stage == types.StageMain {
