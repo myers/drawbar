@@ -218,6 +218,21 @@ func (x *exprState) prepare(step StepDef, jobEnv map[string]string) (stepInputs,
 	return in, nil
 }
 
+// name evaluates a step's name: in its scope: its frame's, with the step's
+// own env: in the env context, as for its script (#35).
+func (x *exprState) name(step StepDef, jobEnv map[string]string) (string, error) {
+	s, err := x.scope(step.Frame, jobEnv)
+	if err != nil {
+		return "", err
+	}
+	env, err := x.eval(s).InterpolateMapStrict(step.Env)
+	if err != nil {
+		return "", fmt.Errorf("env %w", err)
+	}
+	s.env = mergeMaps(s.env, env)
+	return x.eval(s).InterpolateStrict(step.Name)
+}
+
 // condition evaluates a step's if: in the job's scope.
 func (x *exprState) condition(expr string, jobEnv map[string]string) (bool, error) {
 	return x.evaluator(jobEnv, x.jobSteps, nil).EvalCondition(expr)

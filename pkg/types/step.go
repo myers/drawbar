@@ -23,6 +23,9 @@ type StepSpec struct {
 	Report  *int   // forge step this spec reports against; see ManifestStep.Report
 	Partial bool   // more specs of the same forge step follow; see ManifestStep.Partial
 	Name    string
+	// NameExpr marks a Name taken from the step's name:, with ${{ }}
+	// expressions the entrypoint evaluates; see ManifestStep.NameExpr.
+	NameExpr bool
 	// Shell is the step's shell: a built-in name ("sh", "bash", "python",
 	// "pwsh") or a `command [options] {0}` template; empty is `sh -e`.
 	// WorkingDirectory is where a run: step runs, raw (it may hold ${{ }}
@@ -150,13 +153,19 @@ func (c *EvalContext) BuildEvalEnv() *exprparser.EvaluationEnvironment {
 
 // ManifestStep describes a step in the manifest.
 type ManifestStep struct {
-	ID      string            `json:"id"`
-	Name    string            `json:"name"`
-	Command string            `json:"command"`
-	Args    []string          `json:"args,omitempty"` // direct exec mode (no shell)
-	Shell   string            `json:"shell"`          // see StepSpec.Shell
-	Env     map[string]string `json:"env"`
-	WorkDir string            `json:"workdir"` // the workspace
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// NameExpr marks a Name from the step's name: holding ${{ }}
+	// expressions: the entrypoint evaluates it in the step's scope before
+	// the step's first event, masks the secrets in it, and falls back to
+	// the raw text when it doesn't evaluate (#35). A derived name ("Run
+	// <script line>") is never evaluated, as on GitHub.
+	NameExpr bool              `json:"nameExpr,omitempty"`
+	Command  string            `json:"command"`
+	Args     []string          `json:"args,omitempty"` // direct exec mode (no shell)
+	Shell    string            `json:"shell"`          // see StepSpec.Shell
+	Env      map[string]string `json:"env"`
+	WorkDir  string            `json:"workdir"` // the workspace
 	// WorkingDirectory is StepSpec.WorkingDirectory: raw, relative to
 	// WorkDir unless absolute, evaluated just before the step runs (#23).
 	WorkingDirectory string  `json:"workingDirectory,omitempty"`

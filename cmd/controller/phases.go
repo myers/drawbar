@@ -42,8 +42,10 @@ func expandWorkflowSteps(steps []*model.Step, defaults model.RunDefaults, load a
 		// if: is passed through raw for runtime evaluation by the
 		// entrypoint (supports failure()/always()/steps.*).
 		out[workflowIdx] = workflowStep{ID: stepID, If: step.If.Value}
-		// Named from the raw template: a secret never becomes a name (#25).
+		// Named from the raw template (#25); a name: with expressions is
+		// evaluated in the pod, which masks the secrets in it (#35).
 		name := types.StepDisplayName(step.Name, step.Uses, step.Run, step.ID, workflowIdx+1)
+		nameExpr := types.NameHasExpr(step.Name)
 
 		timeout := parseTimeoutMinutes(step.TimeoutMinutes)
 		continueOnError := strings.EqualFold(step.RawContinueOnError, "true")
@@ -62,6 +64,7 @@ func expandWorkflowSteps(steps []*model.Step, defaults model.RunDefaults, load a
 			}
 			out[workflowIdx].Specs = []types.StepSpec{{
 				Name:             name,
+				NameExpr:         nameExpr,
 				Shell:            shell,
 				WorkingDirectory: workDir,
 				Script:           step.Run,
@@ -91,6 +94,7 @@ func expandWorkflowSteps(steps []*model.Step, defaults model.RunDefaults, load a
 			with, env := step.With, step.GetEnv()
 			out[workflowIdx].Specs = []types.StepSpec{{
 				Name:            name,
+				NameExpr:        nameExpr,
 				LocalAction:     dir,
 				With:            with,
 				Env:             env,
@@ -100,6 +104,7 @@ func expandWorkflowSteps(steps []*model.Step, defaults model.RunDefaults, load a
 				// The action's post: script, if it turns out to have one;
 				// the entrypoint applies its post-if.
 				Name:        "Post " + name,
+				NameExpr:    nameExpr,
 				Stage:       types.StagePost,
 				If:          "always()",
 				LocalAction: dir,
@@ -135,9 +140,10 @@ func expandWorkflowSteps(steps []*model.Step, defaults model.RunDefaults, load a
 				f.StepID = stepID
 			}
 			out[workflowIdx].Specs = append(out[workflowIdx].Specs, types.StepSpec{
-				Name:  specName(as, name),
-				Stage: as.Stage,
-				Shell: as.Shell,
+				Name:     specName(as, name),
+				NameExpr: as.Frame != nil && as.NameExpr || as.Frame == nil && nameExpr,
+				Stage:    as.Stage,
+				Shell:    as.Shell,
 				// A composite's run: part's own working-directory.
 				WorkingDirectory: as.WorkingDirectory,
 				Script:           as.Script,

@@ -375,3 +375,43 @@ jobs:
 		"Post Run test/prepost@v1",
 	}, names)
 }
+
+// A name: with expressions is marked for the entrypoint to evaluate, on
+// every spec it names: an action's stages and a remote composite's parts
+// by their own name:. A derived name is not (#35).
+func TestExpandWorkflowSteps_NameExpr(t *testing.T) {
+	wf, err := model.ReadWorkflow(strings.NewReader(`
+on: push
+jobs:
+  j:
+    runs-on: x
+    steps:
+      - name: Build for ${{ matrix.os }}
+        run: make
+      - run: echo ${{ matrix.os }}
+      - name: Pre ${{ matrix.os }}
+        uses: test/prepost@v1
+      - name: Local ${{ matrix.os }}
+        uses: ./.github/actions/hello
+      - name: Comp ${{ matrix.os }}
+        uses: test/composite@v1
+`))
+	require.NoError(t, err)
+	ws, _, err := expandWorkflowSteps(wf.GetJob("j").Steps, model.RunDefaults{}, fakeActions, nil)
+	require.NoError(t, err)
+	got := map[string]bool{}
+	for _, spec := range orderStepPhases(ws) {
+		got[spec.Name] = spec.NameExpr
+	}
+	assert.Equal(t, map[string]bool{
+		"Build for ${{ matrix.os }}":  true,
+		"Run echo ${{ matrix.os }}":   false,
+		"Pre Pre ${{ matrix.os }}":    true,
+		"Pre ${{ matrix.os }}":        true,
+		"Post Pre ${{ matrix.os }}":   true,
+		"Local ${{ matrix.os }}":      true,
+		"Post Local ${{ matrix.os }}": true,
+		"one":                         false,
+		"two":                         false,
+	}, got)
+}

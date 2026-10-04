@@ -899,3 +899,16 @@ func TestBuildJob_ServiceHostAliases(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, job.Spec.Template.Spec.HostAliases)
 }
+
+// A name: with expressions reaches the entrypoint raw, marked for
+// evaluation there (#35).
+func TestBuildManifest_NameExpr(t *testing.T) {
+	manifest := buildManifest(JobConfig{Steps: []types.StepSpec{
+		{ID: "a", Name: "Build for ${{ matrix.os }}", NameExpr: true, Script: "make"},
+		{ID: "b", Name: "Run echo ${{ matrix.os }}", Script: "echo ${{ matrix.os }}"},
+	}})
+	require.Len(t, manifest.Steps, 2)
+	assert.Equal(t, "Build for ${{ matrix.os }}", manifest.Steps[0].Name)
+	assert.True(t, manifest.Steps[0].NameExpr)
+	assert.False(t, manifest.Steps[1].NameExpr)
+}

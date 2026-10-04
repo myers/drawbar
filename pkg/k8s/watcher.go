@@ -314,6 +314,10 @@ func routeStateEvent(event types.StateEvent, rep *reporter.Reporter) {
 	if err != nil {
 		at = time.Now()
 	}
+	// The entrypoint masked an evaluated name already, but only with the
+	// secrets it knows, and a step can write to state.jsonl itself: mask it
+	// as the job log is, ::add-mask:: values included (#35).
+	name := rep.Mask(event.Name)
 	finish := rep.FinishStepAt
 	if event.Partial {
 		finish = rep.FinishStepPartAt
@@ -321,17 +325,17 @@ func routeStateEvent(event types.StateEvent, rep *reporter.Reporter) {
 	switch event.Event {
 	case "start":
 		rep.StartStepAt(stepIdx, at)
-		slog.Info("step started", "step", event.Step, "report", stepIdx, "name", event.Name)
+		slog.Info("step started", "step", event.Step, "report", stepIdx, "name", name)
 	case "end":
 		result := runnerv1.Result_RESULT_SUCCESS
 		if event.ExitCode != 0 {
 			result = runnerv1.Result_RESULT_FAILURE
 		}
 		finish(stepIdx, result, at)
-		slog.Info("step completed", "step", event.Step, "report", stepIdx, "name", event.Name, "exit_code", event.ExitCode)
+		slog.Info("step completed", "step", event.Step, "report", stepIdx, "name", name, "exit_code", event.ExitCode)
 	case "skip":
 		finish(stepIdx, runnerv1.Result_RESULT_SKIPPED, at)
-		slog.Info("step skipped (condition false)", "step", event.Step, "report", stepIdx, "name", event.Name)
+		slog.Info("step skipped (condition false)", "step", event.Step, "report", stepIdx, "name", name)
 	}
 }
 

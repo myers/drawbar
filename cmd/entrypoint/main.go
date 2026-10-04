@@ -86,7 +86,8 @@ func runEntrypoint(manifestPath, workDir string) bool {
 
 	// Everything from here on reaches the controller as tagged lines.
 	jobLog = newStepLog(os.Stderr)
-	defer func() { jobLog = nil }()
+	nameMask = newSecretMask(manifest.Context)
+	defer func() { jobLog, nameMask = nil, nil }()
 
 	stateFile, err := os.OpenFile(filepath.Join(workDir, "state.jsonl"),
 		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
@@ -154,16 +155,22 @@ func runEntrypoint(manifestPath, workDir string) bool {
 			}
 		}
 
+		// The env context of the job's scope: its env: and what earlier
+		// steps wrote to GITHUB_ENV.
+		jobEnv := mergeMaps(exprs.jobEnv, accumulatedEnv)
+
+		// A name: is evaluated before the step's first event and line,
+		// its secrets masked (#35).
+		step.Name = displayName(step.Name, step.NameExpr, lowerLabel(i, step), func(string) (string, error) {
+			return exprs.name(step, jobEnv)
+		})
+
 		// A group's later specs (an action's post, a composite's later
 		// parts) run only if its first main spec ran.
 		if leaderSkipped(step, stepResults) {
 			writeState(stateFile, stepEvent("skip", i, step, 0))
 			continue
 		}
-
-		// The env context of the job's scope: its env: and what earlier
-		// steps wrote to GITHUB_ENV.
-		jobEnv := mergeMaps(exprs.jobEnv, accumulatedEnv)
 
 		// Evaluate runtime if: condition.
 		if step.If != "" {

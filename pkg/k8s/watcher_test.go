@@ -1062,3 +1062,24 @@ func TestStreamLogs_UntaggedLineFollowsState(t *testing.T) {
 	assert.Equal(t, int64(1), steps[1].LogLength)
 	assert.Equal(t, "panic: boom", mc.logCalls[0].Rows[0].Content)
 }
+
+// A step name from state.jsonl reaches the controller's log masked as the
+// job log is, secrets and ::add-mask:: values alike: the entrypoint masks
+// only the secrets it knows, and a step can write state.jsonl itself (#35).
+func TestRouteStateEvent_MasksNameInControllerLog(t *testing.T) {
+	prev := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+
+	rep := newTestReporter(1, 2)
+	rep.SetSecrets([]string{"s3cr3t-dummy-value"})
+	rep.AddMask("added-mask-value")
+	for _, ev := range []string{"start", "end", "skip"} {
+		routeStateEvent(types.StateEvent{Event: ev, Step: 0, Name: "Leak s3cr3t-dummy-value added-mask-value"}, rep)
+	}
+	out := buf.String()
+	assert.Equal(t, 3, strings.Count(out, "Leak *** ***"), out)
+	assert.NotContains(t, out, "s3cr3t-dummy-value")
+	assert.NotContains(t, out, "added-mask-value")
+}

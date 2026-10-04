@@ -577,8 +577,10 @@ func (m *ActionMeta) compositeStepSpecs(stepWith map[string]string, stepEnv map[
 		if partID == "" {
 			partID = fmt.Sprintf("__%d", i)
 		}
-		// Named from the raw template: a secret never becomes a name (#25).
+		// Named from the raw template (#25); a name: with expressions is
+		// evaluated in the pod, in this composite's scope (#35).
 		name := types.StepDisplayName(step.Name, step.Uses, step.Run, step.ID, i+1)
+		nameExpr := types.NameHasExpr(step.Name)
 		var part []types.StepSpec
 		if step.Run != "" {
 			part = []types.StepSpec{{
@@ -644,6 +646,7 @@ func (m *ActionMeta) compositeStepSpecs(stepWith map[string]string, stepEnv map[
 				// action): evaluated in this composite's scope, and shown
 				// under the part's name.
 				sp.Name = types.StageDisplayName(sp.Stage, name)
+				sp.NameExpr = nameExpr
 				sp.Frame = frame
 				sp.FrameStepID = partID
 				if sp.Stage == types.StageMain {

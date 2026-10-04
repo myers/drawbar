@@ -121,7 +121,13 @@ on success: snapshot workspace (optional)  ->  TTL cleanup
   controller/entrypoint boundary (serialized as JSON in `manifest.json`).
   `StepDisplayName` names every step and composite part in the job log by
   GitHub's fallback (`name:`, `Run <uses>`, `Run <first script line>`, id,
-  `Step N`), from the raw template so a secret never becomes a name (#25).
+  `Step N`), from the raw template (#25). A `name:` holding `${{ }}` is
+  marked `NameExpr` and evaluated by the entrypoint in the step's scope
+  before its first event, falling back to the raw text with a warning; the
+  pod masks the job's secrets in it, and the controller masks the name
+  again (`Reporter.Mask`) before logging it. A derived name is never
+  evaluated. Gitea's own step list is built server-side from the workflow,
+  so it shows `name:` raw: the runner protocol carries no step names (#35).
 - `pkg/version/` — version + git commit, set via ldflags.
 - `pkg/workflow/` — minimal wrapper around `act/model.ReadWorkflow` that
   enforces "exactly one job per task" (Forgejo pre-selects the job), and

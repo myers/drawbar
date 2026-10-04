@@ -14,8 +14,9 @@ const maxScriptNameRunes = 80
 // else "Run <first non-empty line of run:>" (cut at 80 characters), else
 // its id:, else "Step <n>" (#25).
 //
-// Everything is taken from the unevaluated template, so a secret's value
-// never becomes a name: a script's `${{ secrets.X }}` stays a template.
+// Everything is taken from the unevaluated template. Only a name: is
+// evaluated later, in the pod (NameHasExpr, #35); a script's
+// `${{ secrets.X }}` in a derived name stays a template, as on GitHub.
 func StepDisplayName(name, uses, run, id string, n int) string {
 	if s := strings.TrimSpace(name); s != "" {
 		return s
@@ -35,6 +36,12 @@ func StepDisplayName(name, uses, run, id string, n int) string {
 		return s
 	}
 	return fmt.Sprintf("Step %d", n)
+}
+
+// NameHasExpr reports whether a step's name: holds a ${{ }} expression,
+// which the entrypoint evaluates when the step runs (#35).
+func NameHasExpr(name string) bool {
+	return strings.Contains(name, "${{")
 }
 
 // StageDisplayName is the name of a step's pre or post stage: "Pre <name>"

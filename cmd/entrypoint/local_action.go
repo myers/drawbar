@@ -236,8 +236,10 @@ func (la *localAction) runComposite(ctx context.Context, uses, dir string, actio
 		if id == "" {
 			id = fmt.Sprintf("__%d", i)
 		}
-		// Named from the raw template: a secret never becomes a name (#25).
-		name := types.StepDisplayName(s.Name, s.Uses, s.Run, s.ID, i+1)
+		// A part's name: is evaluated in the action's scope, its secrets
+		// masked; a derived name stays raw (#25, #35).
+		name := displayName(types.StepDisplayName(s.Name, s.Uses, s.Run, s.ID, i+1),
+			types.NameHasExpr(s.Name), fmt.Sprintf("local action %s, step %d", uses, i+1), ev.InterpolateStrict)
 		ok, err := ev.EvalCondition(s.If.Value)
 		if err != nil {
 			return fmt.Errorf("local action %s, step %s: %w", uses, name, err)

@@ -414,3 +414,29 @@ runs:
 		"Named",
 	}, names)
 }
+
+// A composite part's name: with expressions is marked for the entrypoint to
+// evaluate in the composite's scope; a derived name is not (#35).
+func TestToStepSpecs_CompositePartNameExpr(t *testing.T) {
+	action, err := ReadAction(strings.NewReader(`
+runs:
+  using: composite
+  steps:
+    - name: Part for ${{ inputs.x }}
+      shell: sh
+      run: echo one
+    - shell: sh
+      run: echo ${{ inputs.x }}
+    - name: Local ${{ inputs.x }}
+      uses: ./.github/actions/hello
+`))
+	require.NoError(t, err)
+	m := &ActionMeta{Ref: &ActionRef{Org: "o", Repo: "c", Ref: "v1"}, Dir: "o-c-v1", Action: action}
+	specs, err := m.ToStepSpecs(nil, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, specs, 3)
+	assert.True(t, specs[0].NameExpr)
+	assert.False(t, specs[1].NameExpr)
+	assert.True(t, specs[2].NameExpr)
+	assert.NotNil(t, specs[0].Frame)
+}

@@ -525,6 +525,7 @@ func buildManifest(cfg JobConfig) types.Manifest {
 			PartIf:           s.PartIf,
 			ID:               s.ID,
 			Name:             s.Name,
+			NameExpr:         s.NameExpr,
 			Command:          s.Script,
 			Args:             s.Args,
 			Shell:            s.Shell,
