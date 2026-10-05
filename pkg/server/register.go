@@ -66,12 +66,17 @@ func EnsureRegistered(ctx context.Context, cfg RegisterConfig) (*Client, error) 
 		client := NewClient(reg.Address, cfg.Insecure, reg.UUID, reg.Token,
 			cfg.FetchInterval, cfg.HTTPTimeout)
 
-		if err := declare(ctx, client, cfg.Version, cfg.Labels); err != nil {
-			slog.Warn("declare failed, re-registering", "error", err)
-			// Fall through to re-register.
-		} else {
+		err := declareWithRetry(ctx, client, cfg.Version, cfg.Labels)
+		if err == nil {
 			return client, nil
 		}
+		// Only an auth error means the server has forgotten this runner.
+		// Gitea's Register always mints a new runner UUID, so re-registering
+		// on a transient failure would leave another runner row behind.
+		if connect.CodeOf(err) != connect.CodeUnauthenticated {
+			return nil, fmt.Errorf("declaring existing registration: %w", err)
+		}
+		slog.Warn("saved credentials rejected by server, re-registering", "error", err)
 	}
 
 	if cfg.RegistrationToken == "" {
@@ -135,6 +140,32 @@ func register(ctx context.Context, cfg RegisterConfig) (*Client, error) {
 	}
 
 	return authedClient, nil
+}
+
+// declareBackoff is the wait before each retry of a Declare that failed
+// with anything but an auth error. A var so tests can shorten it.
+var declareBackoff = []time.Duration{
+	2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second,
+}
+
+// declareWithRetry calls Declare, retrying transient failures with backoff.
+// An Unauthenticated error is returned at once: retrying cannot fix it.
+// Once the retries run out, the last error is returned.
+func declareWithRetry(ctx context.Context, client *Client, version string, labels []string) error {
+	err := declare(ctx, client, version, labels)
+	for _, wait := range declareBackoff {
+		if err == nil || connect.CodeOf(err) == connect.CodeUnauthenticated {
+			return err
+		}
+		slog.Warn("declare failed, retrying", "error", err, "backoff", wait)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w (last declare error: %v)", ctx.Err(), err)
+		case <-time.After(wait):
+		}
+		err = declare(ctx, client, version, labels)
+	}
+	return err
 }
 
 func declare(ctx context.Context, client *Client, version string, labels []string) error {

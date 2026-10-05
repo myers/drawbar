@@ -206,6 +206,12 @@ type fullHandler struct {
 	registerErr error
 	declareErr  error
 	runnerResp  *runnerv1.Runner
+
+	// declareErrs, when set, gives the error for each Declare call in turn;
+	// calls past its end use declareErr.
+	declareErrs   []error
+	declareCalls  int
+	registerCalls int
 }
 
 func (h *fullHandler) serveMux(prefix string) *http.ServeMux {
@@ -223,6 +229,7 @@ func (h *fullHandler) serveMux(prefix string) *http.ServeMux {
 	mux.Handle(prefix+runnerv1connect.RunnerServiceRegisterProcedure, connect.NewUnaryHandler(
 		runnerv1connect.RunnerServiceRegisterProcedure,
 		func(_ context.Context, _ *connect.Request[runnerv1.RegisterRequest]) (*connect.Response[runnerv1.RegisterResponse], error) {
+			h.registerCalls++
 			if h.registerErr != nil {
 				return nil, h.registerErr
 			}
@@ -236,6 +243,13 @@ func (h *fullHandler) serveMux(prefix string) *http.ServeMux {
 	mux.Handle(prefix+runnerv1connect.RunnerServiceDeclareProcedure, connect.NewUnaryHandler(
 		runnerv1connect.RunnerServiceDeclareProcedure,
 		func(_ context.Context, _ *connect.Request[runnerv1.DeclareRequest]) (*connect.Response[runnerv1.DeclareResponse], error) {
+			h.declareCalls++
+			if n := h.declareCalls - 1; n < len(h.declareErrs) {
+				if err := h.declareErrs[n]; err != nil {
+					return nil, err
+				}
+				return connect.NewResponse(&runnerv1.DeclareResponse{}), nil
+			}
 			if h.declareErr != nil {
 				return nil, h.declareErr
 			}
@@ -340,4 +354,94 @@ func TestSecretStore_Save_CreatesWhenMissing(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 1, creates)
+}
+
+// --- re-register only on auth errors ---
+
+func shortDeclareBackoff(t *testing.T) {
+	t.Helper()
+	saved := declareBackoff
+	declareBackoff = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { declareBackoff = saved })
+}
+
+func ensureWithSavedCreds(t *testing.T, h *fullHandler) (*Client, *FileStore, error) {
+	t.Helper()
+	server := httptest.NewServer(h.serveMux("/api/actions"))
+	t.Cleanup(server.Close)
+
+	store := &FileStore{Path: filepath.Join(t.TempDir(), "creds.json")}
+	ctx := context.Background()
+	require.NoError(t, store.Save(ctx, &Registration{
+		ID: 7, UUID: "old-uuid", Name: "runner", Token: "old-tok", Address: server.URL,
+	}))
+
+	client, err := EnsureRegistered(ctx, RegisterConfig{
+		Endpoint:          server.URL,
+		RegistrationToken: "reg-token",
+		Name:              "runner",
+		Labels:            []string{"ubuntu"},
+		Version:           "1.0",
+		Store:             store,
+		FetchInterval:     time.Second,
+		HTTPTimeout:       5 * time.Second,
+	})
+	return client, store, err
+}
+
+// The server has forgotten the runner: Declare answers Unauthenticated,
+// and drawbar registers again with its registration token.
+func TestEnsureRegistered_Unauthenticated_Reregisters(t *testing.T) {
+	shortDeclareBackoff(t)
+	h := &fullHandler{
+		declareErrs: []error{connect.NewError(connect.CodeUnauthenticated, fmt.Errorf("unregistered runner"))},
+		runnerResp:  &runnerv1.Runner{Id: 8, Uuid: "new-uuid", Name: "runner", Token: "new-tok"},
+	}
+	client, store, err := ensureWithSavedCreds(t, h)
+	require.NoError(t, err)
+	assert.NotNil(t, client)
+	assert.Equal(t, 1, h.registerCalls)
+	// No retry of the rejected Declare: one before Register, one after.
+	assert.Equal(t, 2, h.declareCalls)
+
+	loaded, err := store.Load(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "new-uuid", loaded.UUID)
+}
+
+// A transient Declare failure is retried and never registers a new runner.
+func TestEnsureRegistered_TransientDeclareError_RetriesWithoutRegistering(t *testing.T) {
+	shortDeclareBackoff(t)
+	h := &fullHandler{
+		declareErrs: []error{
+			connect.NewError(connect.CodeUnavailable, fmt.Errorf("gt restarting")),
+			connect.NewError(connect.CodeInternal, fmt.Errorf("db busy")),
+			nil,
+		},
+	}
+	client, store, err := ensureWithSavedCreds(t, h)
+	require.NoError(t, err)
+	assert.NotNil(t, client)
+	assert.Equal(t, 0, h.registerCalls)
+	assert.Equal(t, 3, h.declareCalls)
+
+	loaded, err := store.Load(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "old-uuid", loaded.UUID, "saved credentials must be kept")
+}
+
+// A Declare failure that outlasts the retries is returned, still without
+// registering a new runner.
+func TestEnsureRegistered_PersistentDeclareError_ReturnsError(t *testing.T) {
+	shortDeclareBackoff(t)
+	h := &fullHandler{declareErr: connect.NewError(connect.CodeUnavailable, fmt.Errorf("down"))}
+	_, store, err := ensureWithSavedCreds(t, h)
+	require.Error(t, err)
+	assert.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	assert.Equal(t, 0, h.registerCalls)
+	assert.Equal(t, 1+len(declareBackoff), h.declareCalls)
+
+	loaded, err := store.Load(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "old-uuid", loaded.UUID)
 }
