@@ -6,6 +6,8 @@ import (
 	runnerv1 "code.gitea.io/actions-proto-go/runner/v1"
 	"github.com/nektos/act/pkg/exprparser"
 	"github.com/nektos/act/pkg/model"
+
+	"github.com/myers/drawbar/pkg/types"
 )
 
 // BuildGithubContext extracts a GithubContext from the task's Context protobuf struct.
@@ -84,10 +86,6 @@ func BuildEnvironment(task *runnerv1.Task, jobEnv map[string]string) *exprparser
 		Vars:    task.GetVars(),
 		Needs:   needs,
 		Steps:   make(map[string]*model.StepResult),
-		Runner: map[string]any{
-			"os":   "linux",
-			"arch": "x64",
-			"name": "drawbar",
-		},
+		Runner:  types.RunnerContext(types.DebugEnabled(task.GetSecrets(), task.GetVars())),
 	}
 }

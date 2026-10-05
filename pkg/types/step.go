@@ -147,7 +147,7 @@ func (c *EvalContext) BuildEvalEnv() *exprparser.EvaluationEnvironment {
 		Inputs:   c.Inputs,
 		Steps:    make(map[string]*model.StepResult),
 		Job:      &model.JobContext{Status: "success"},
-		Runner:   map[string]any{"os": "linux", "arch": "x64", "name": "drawbar", "temp": "/tmp"},
+		Runner:   RunnerContext(DebugEnabled(c.Secrets, c.Vars)),
 	}
 }
 

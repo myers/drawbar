@@ -11,6 +11,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/structpb"
+
+	"github.com/myers/drawbar/pkg/types"
 )
 
 func makeTask() *runnerv1.Task {
@@ -307,4 +309,27 @@ func TestSetStepResult_UnknownOutcomeWarnsAndDefaultsToSuccess(t *testing.T) {
 		"unknown outcome must surface a warn log; got: %q", buf.String())
 	assert.Contains(t, buf.String(), "skipped",
 		"warn log must include the offending value; got: %q", buf.String())
+}
+
+// Debug mode (#39): runner.debug is '1' when ACTIONS_STEP_DEBUG or
+// ACTIONS_RUNNER_DEBUG is true, as a secret or a variable, else empty.
+func TestInterpolate_RunnerDebug(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		secrets, vars map[string]string
+		debug, cmp    string
+	}{
+		{"off", nil, nil, "", "false"},
+		{"var", nil, map[string]string{"ACTIONS_STEP_DEBUG": "true"}, "1", "true"},
+		{"secret", map[string]string{"ACTIONS_RUNNER_DEBUG": "true"}, nil, "1", "true"},
+	} {
+		for _, env := range []*exprparser.EvaluationEnvironment{
+			(&types.EvalContext{Secrets: c.secrets, Vars: c.vars}).BuildEvalEnv(),
+			BuildEnvironment(&runnerv1.Task{Secrets: c.secrets, Vars: c.vars}, nil),
+		} {
+			eval := NewEvaluator(env)
+			assert.Equal(t, c.debug, eval.Interpolate("${{ runner.debug }}"), c.name)
+			assert.Equal(t, c.cmp, eval.Interpolate("${{ runner.debug == '1' }}"), c.name)
+		}
+	}
 }

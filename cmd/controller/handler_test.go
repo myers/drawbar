@@ -261,6 +261,58 @@ jobs:
 	assert.Contains(t, manifest, forgeToken)
 }
 
+// Debug mode (#39): ACTIONS_STEP_DEBUG=true as a variable sets
+// RUNNER_DEBUG=1 for every step; without it RUNNER_DEBUG is unset.
+func TestMakeTaskHandler_DebugModeSetsRunnerDebug(t *testing.T) {
+	for _, c := range []struct {
+		id   int64
+		vars map[string]string
+		want bool
+	}{
+		{31, map[string]string{"ACTIONS_STEP_DEBUG": "true"}, true},
+		{32, nil, false},
+	} {
+		env := newHandlerTestEnv(t)
+		env.spawnPod("test-ns", c.id)
+		task := &runnerv1.Task{
+			Id: c.id,
+			WorkflowPayload: []byte(`name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "$RUNNER_DEBUG"
+`),
+			Context: defaultTaskContext(),
+			Vars:    c.vars,
+		}
+		handler := makeTaskHandler(TaskHandlerConfig{
+			K8sClient:    env.k8sClient,
+			ServerClient: env.forgejoClient,
+			Labels:       labels.Labels{labels.MustParse("ubuntu-latest:docker://node:24")},
+			Namespace:    "test-ns",
+			Timeout:      5 * time.Minute,
+			WatchConfig:  defaultWatchConfig(),
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		handler(ctx, task)
+		cancel()
+		env.assertResult(runnerv1.Result_RESULT_SUCCESS)
+
+		var manifest struct {
+			BaseEnv map[string]string `json:"baseEnv"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(manifestJSON(t, env, "test-ns", c.id)), &manifest))
+		v, ok := manifest.BaseEnv["RUNNER_DEBUG"]
+		if c.want {
+			assert.Equal(t, "1", v)
+		} else {
+			assert.False(t, ok, "RUNNER_DEBUG set without debug mode")
+		}
+	}
+}
+
 // The values of the job secrets a job is granted, and the forge's secrets,
 // are masked in its log along with their encoded forms (#14).
 func TestMakeTaskHandler_MasksJobSecretsAndEncodings(t *testing.T) {

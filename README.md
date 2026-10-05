@@ -202,6 +202,8 @@ steps:
 
 The `drawbar/cache` action is a no-op at runtime — the controller reads `key`, `path`, and `restore-keys` from the step environment at job-build time and sets up bind mounts before the pod starts.
 
+A fresh checkout writes every source file with a new mtime, which would make mtime-based tools (cargo, make) rebuild everything the workspace owns. So at job end the runner records each clean tracked file's blob id and mtime in the cache, and after the next job's checkout it restores the recorded mtime to every file whose content is unchanged. Changed files keep their fresh mtime and are rebuilt.
+
 ## Artifacts
 
 Use `actions/upload-artifact@v3` and `actions/download-artifact@v3` for passing data between jobs:
@@ -439,6 +441,19 @@ kubectl logs -n drawbar <pod-name> -c runner
 ```
 
 The runner container's stdout/stderr contains all step output, including `::error::` and `::debug::` workflow commands. Each step failure prints `Step N (name) failed with exit code X`.
+
+### Debug mode
+
+As on GitHub, set a repository secret or variable `ACTIONS_STEP_DEBUG` (or `ACTIONS_RUNNER_DEBUG`) to `true` to turn on debug mode for the repository's jobs. drawbar then shows `::debug::` messages, sets `RUNNER_DEBUG=1` in every step's environment, and makes `${{ runner.debug }}` evaluate to `'1'` (empty otherwise). Tools don't get verbose on their own; opt in per workflow, e.g.
+
+```yaml
+jobs:
+  build:
+    env:
+      CARGO_TERM_VERBOSE: ${{ runner.debug == '1' }}
+```
+
+Remove the secret or variable to turn debug mode off again.
 
 ### Node action fails silently (exit 0, no output)
 

@@ -1053,6 +1053,12 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 			baseEnv[k] = v
 		}
 
+		// Debug mode (#39): RUNNER_DEBUG=1 in every step, as on GitHub.
+		debugEnabled := types.DebugEnabled(task.GetSecrets(), task.GetVars())
+		if debugEnabled {
+			baseEnv["RUNNER_DEBUG"] = "1"
+		}
+
 		// Inject a per-job cache URL if cache is enabled. The URL carries a
 		// random token that scopes the job to its repo and ref and is revoked
 		// when the task ends.
@@ -1240,7 +1246,6 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		if watchCfg.PollInterval == 0 {
 			watchCfg = k8s.DefaultWatchConfig()
 		}
-		debugEnabled := task.GetSecrets()["ACTIONS_STEP_DEBUG"] == "true"
 		watchCfg.CommandProc = reporter.NewCommandProcessor(rep, debugEnabled)
 		result, watchErr := k8s.WatchJob(watchCtx, cfg.K8sClient, ns, created.Name, rep, watchCfg)
 		if watchErr != nil && !cancelledOnForge(rep) {
