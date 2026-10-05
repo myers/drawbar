@@ -143,6 +143,7 @@ func runEntrypoint(manifestPath, workDir string) bool {
 		}
 	}
 
+	mtimesRestored := false
 	for i, step := range manifest.Steps {
 		// Refresh /workspace/<path> -> /cache/<path> symlinks before every
 		// step. The previous step (most often actions/checkout) may have
@@ -152,6 +153,11 @@ func runEntrypoint(manifestPath, workDir string) bool {
 			if err := mirrorCachePaths(workspaceRoot, cacheMirrorRoot, manifest.CachePaths); err != nil {
 				fmt.Fprintf(stderr(), "cache mirror fatal: %v\n", err)
 				os.Exit(1)
+			}
+			// Once a checkout is in place, give its unchanged files the
+			// mtimes the cached outputs were built against (#38).
+			if !mtimesRestored {
+				mtimesRestored = restoreMtimesLogged()
 			}
 		}
 
@@ -337,6 +343,12 @@ func runEntrypoint(manifestPath, workDir string) bool {
 			}
 			// Continue to let subsequent steps with if: conditions evaluate.
 		}
+	}
+
+	// Record the sources' mtimes beside the outputs built from them, for
+	// the next job restoring this cache (#38).
+	if len(manifest.CachePaths) > 0 {
+		recordMtimesLogged()
 	}
 
 	// Write final results.

@@ -164,6 +164,13 @@ confusion:
    for ZFS-backed CSI drivers where snapshot/clone is O(1). Bind-mounts
    declared paths (e.g. `target/`, `node_modules/`) into `/workspace`.
    Disabled by default; requires a snapshot-capable CSI driver.
+   The entrypoint also keeps sources' mtimes across jobs (#38,
+   `cmd/entrypoint/mtimes.go`): at job end it records each clean tracked
+   file's blob id and mtime in `/cache/.drawbar/workspace-mtimes.json`;
+   after the next job's checkout it gives every file with the same blob
+   id its recorded mtime, so cargo/make don't rebuild unchanged sources.
+   Changed files keep their checkout mtime. Not commit times: under a
+   prefix restore-key those can predate the cached build.
 
 3. **Artifact cache** (`pkg/cache`) — the GitHub Actions cache HTTP API
    on `:9300`, backed by SQLite + filesystem. Consumed by
