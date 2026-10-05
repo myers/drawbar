@@ -2,13 +2,17 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -37,6 +41,15 @@ const mtimesRecordPath = ".drawbar/workspace-mtimes.json"
 type mtimesRecord struct {
 	Version int                    `json:"version"`
 	Files   map[string]mtimesEntry `json:"files"`
+	// Dirs holds each directory above a recorded file, "." included.
+	// cargo's rerun-if-changed on a directory counts the directory's
+	// own mtime, which a checkout sets fresh.
+	Dirs map[string]dirEntry `json:"dirs,omitempty"`
+}
+
+type dirEntry struct {
+	Entries string `json:"entries"` // sha256 of the names and types in it
+	MtimeNs int64  `json:"mtime_ns"`
 }
 
 type mtimesEntry struct {
@@ -111,8 +124,8 @@ func cleanTrackedBlobs(workspace string) (map[string]string, error) {
 }
 
 // recordWorkspaceMtimes writes the mtimes of the workspace's clean
-// tracked files into the cache. A workspace that isn't a git checkout
-// records nothing.
+// tracked files, and of the directories holding them, into the cache. A
+// workspace that isn't a git checkout records nothing.
 func recordWorkspaceMtimes(workspace, cache string) (int, error) {
 	if !isGitWorkspace(workspace) {
 		return 0, nil
@@ -121,13 +134,27 @@ func recordWorkspaceMtimes(workspace, cache string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	rec := mtimesRecord{Version: 1, Files: make(map[string]mtimesEntry, len(blobs))}
+	rec := mtimesRecord{
+		Version: 1,
+		Files:   make(map[string]mtimesEntry, len(blobs)),
+		Dirs:    make(map[string]dirEntry),
+	}
 	for path, blob := range blobs {
 		info, err := os.Lstat(filepath.Join(workspace, path))
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		rec.Files[path] = mtimesEntry{Blob: blob, MtimeNs: info.ModTime().UnixNano()}
+		for d := filepath.Dir(path); ; d = filepath.Dir(d) {
+			if _, seen := rec.Dirs[d]; !seen {
+				if e, err := statDir(workspace, d); err == nil {
+					rec.Dirs[d] = e
+				}
+			}
+			if d == "." {
+				break
+			}
+		}
 	}
 	data, err := json.Marshal(rec)
 	if err != nil {
@@ -156,53 +183,140 @@ func recordWorkspaceMtimes(workspace, cache string) (int, error) {
 	return len(rec.Files), nil
 }
 
-// restoreWorkspaceMtimes gives each clean tracked file whose blob id
-// matches the cache's record the mtime recorded with it. It returns
-// done=false while the workspace holds no checkout yet, so the caller
-// tries again at the next step; any other outcome is final.
-func restoreWorkspaceMtimes(workspace, cache string) (done bool, restored, tracked int, err error) {
-	if !isGitWorkspace(workspace) {
-		return false, 0, 0, nil
-	}
-	data, err := os.ReadFile(filepath.Join(cache, mtimesRecordPath))
-	if errors.Is(err, fs.ErrNotExist) {
-		return true, 0, 0, nil
-	}
+// statDir describes workspace-relative directory rel: its mtime and a
+// digest of its entries' names and types, tracked or not.
+func statDir(workspace, rel string) (dirEntry, error) {
+	full := filepath.Join(workspace, rel)
+	info, err := os.Lstat(full)
 	if err != nil {
-		return true, 0, 0, fmt.Errorf("reading record: %w", err)
+		return dirEntry{}, err
 	}
-	var rec mtimesRecord
-	if err := json.Unmarshal(data, &rec); err != nil {
-		return true, 0, 0, fmt.Errorf("decoding record: %w", err)
+	if !info.IsDir() {
+		return dirEntry{}, fmt.Errorf("%s: not a directory", rel)
 	}
-	if rec.Version != 1 {
-		return true, 0, 0, fmt.Errorf("record version %d unsupported", rec.Version)
+	entries, err := os.ReadDir(full) // sorted by name
+	if err != nil {
+		return dirEntry{}, err
+	}
+	h := sha256.New()
+	for _, e := range entries {
+		fmt.Fprintf(h, "%s\x00%d\x00", e.Name(), e.Type())
+	}
+	return dirEntry{Entries: hex.EncodeToString(h.Sum(nil)), MtimeNs: info.ModTime().UnixNano()}, nil
+}
+
+// mtimesResult says what restoreWorkspaceMtimes did.
+type mtimesResult struct {
+	Done     bool // false: no checkout yet, try again at the next step
+	Tracked  int  // clean tracked files
+	Restored int  // files given their recorded mtime
+	Retied   int  // files moved off a shared mtime
+	Dirs     int  // directories given their recorded mtime
+}
+
+// restoreWorkspaceMtimes gives each clean tracked file whose blob id
+// matches the cache's record the mtime recorded with it, and each
+// recorded directory whose entries are unchanged its recorded mtime.
+// Result.Done is false while the workspace holds no checkout yet, so the
+// caller tries again at the next step; any other outcome is final.
+//
+// It also leaves no two tracked files with one mtime, record or not.
+// Filesystem timestamps are coarse, so a checkout gives many files the
+// same one, and cargo fingerprints a build script without
+// rerun-if-changed by its package's newest file *and that file's path*.
+// On a tie the path depends on directory order, which differs between
+// checkouts, and the build script reruns. Ties are broken by path, a
+// nanosecond at a time; a restore of a record without ties moves nothing.
+func restoreWorkspaceMtimes(workspace, cache string) (mtimesResult, error) {
+	var res mtimesResult
+	if !isGitWorkspace(workspace) {
+		return res, nil
+	}
+	res.Done = true
+
+	var rec *mtimesRecord
+	data, err := os.ReadFile(filepath.Join(cache, mtimesRecordPath))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return res, fmt.Errorf("reading record: %w", err)
+	default:
+		rec = &mtimesRecord{}
+		if err := json.Unmarshal(data, rec); err != nil {
+			return res, fmt.Errorf("decoding record: %w", err)
+		}
+		if rec.Version != 1 {
+			return res, fmt.Errorf("record version %d unsupported", rec.Version)
+		}
 	}
 
 	blobs, err := cleanTrackedBlobs(workspace)
 	if err != nil {
-		return true, 0, 0, err
+		return res, err
 	}
+	type file struct {
+		path      string
+		now, want int64
+	}
+	files := make([]file, 0, len(blobs))
 	for path, blob := range blobs {
-		e, ok := rec.Files[path]
-		if !ok || e.Blob != blob {
-			continue
-		}
-		full := filepath.Join(workspace, path)
-		info, err := os.Lstat(full)
+		info, err := os.Lstat(filepath.Join(workspace, path))
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		t := time.Unix(0, e.MtimeNs)
-		if err := os.Chtimes(full, t, t); err != nil {
+		f := file{path: path, now: info.ModTime().UnixNano()}
+		f.want = f.now
+		if rec != nil {
+			if e, ok := rec.Files[path]; ok && e.Blob == blob {
+				f.want = e.MtimeNs
+				res.Restored++
+			}
+		}
+		files = append(files, f)
+	}
+	res.Tracked = len(files)
+
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].want != files[j].want {
+			return files[i].want < files[j].want
+		}
+		return files[i].path < files[j].path
+	})
+	last := int64(math.MinInt64)
+	for i := range files {
+		f := &files[i]
+		if f.want <= last {
+			f.want = last + 1
+			res.Retied++
+		}
+		last = f.want
+		if f.want == f.now {
 			continue
 		}
-		restored++
+		t := time.Unix(0, f.want)
+		_ = os.Chtimes(filepath.Join(workspace, f.path), t, t)
 	}
+
+	// Directories last: setting a file's times leaves its directory's
+	// alone. A directory whose entries differ from the record's (a build
+	// wrote into it, a file came or went) keeps its checkout mtime.
+	if rec != nil {
+		for d, e := range rec.Dirs {
+			cur, err := statDir(workspace, d)
+			if err != nil || cur.Entries != e.Entries {
+				continue
+			}
+			t := time.Unix(0, e.MtimeNs)
+			if os.Chtimes(filepath.Join(workspace, d), t, t) == nil {
+				res.Dirs++
+			}
+		}
+	}
+
 	// Bring the index's stat data up to date with the new mtimes, so
 	// the next git status needn't rehash every file.
 	_, _ = runGit(workspace, "update-index", "-q", "--refresh")
-	return true, restored, len(blobs), nil
+	return res, nil
 }
 
 // restoreMtimesLogged runs restoreWorkspaceMtimes on the job's workspace
@@ -210,15 +324,15 @@ func restoreWorkspaceMtimes(workspace, cache string) (done bool, restored, track
 // restore is settled (see restoreWorkspaceMtimes).
 func restoreMtimesLogged() bool {
 	start := time.Now()
-	done, restored, tracked, err := restoreWorkspaceMtimes(workspaceRoot, cacheMirrorRoot)
+	res, err := restoreWorkspaceMtimes(workspaceRoot, cacheMirrorRoot)
 	switch {
 	case err != nil:
 		fmt.Fprintf(stderr(), "drawbar: not restoring workspace mtimes: %v\n", err)
-	case done && tracked > 0:
-		fmt.Fprintf(stderr(), "drawbar: restored the cached mtimes of %d of %d tracked files (%s)\n",
-			restored, tracked, time.Since(start).Round(time.Millisecond))
+	case res.Done && res.Tracked > 0:
+		fmt.Fprintf(stderr(), "drawbar: restored the cached mtimes of %d of %d tracked files and %d directories, moved %d off a shared mtime (%s)\n",
+			res.Restored, res.Tracked, res.Dirs, res.Retied, time.Since(start).Round(time.Millisecond))
 	}
-	return done
+	return res.Done || err != nil
 }
 
 // recordMtimesLogged runs recordWorkspaceMtimes on the job's workspace

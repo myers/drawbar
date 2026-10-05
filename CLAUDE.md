@@ -170,7 +170,11 @@ confusion:
    after the next job's checkout it gives every file with the same blob
    id its recorded mtime, so cargo/make don't rebuild unchanged sources.
    Changed files keep their checkout mtime. Not commit times: under a
-   prefix restore-key those can predate the cached build.
+   prefix restore-key those can predate the cached build. Directories
+   above tracked files get their recorded mtime back only if their
+   entries (tracked or not) are unchanged, and no two tracked files keep
+   one mtime (cargo fingerprints a build script without rerun-if-changed
+   by the newest file's mtime *and path*; ties are broken by path).
 
 3. **Artifact cache** (`pkg/cache`) — the GitHub Actions cache HTTP API
    on `:9300`, backed by SQLite + filesystem. Consumed by

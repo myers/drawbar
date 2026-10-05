@@ -74,8 +74,10 @@ func TestMtimes_UnchangedFilesGetRecordedMtime(t *testing.T) {
 
 	// Job 1: checkout, then pretend the files are old, and record.
 	checkout(t, origin, ws)
-	for _, p := range []string{"a.txt", "sub/b.txt", "c.txt"} {
-		if err := os.Chtimes(filepath.Join(ws, p), longAgo, longAgo); err != nil {
+	old := map[string]time.Time{}
+	for i, p := range []string{"a.txt", "sub/b.txt", "c.txt"} {
+		old[p] = longAgo.Add(time.Duration(i) * time.Second)
+		if err := os.Chtimes(filepath.Join(ws, p), old[p], old[p]); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -89,16 +91,16 @@ func TestMtimes_UnchangedFilesGetRecordedMtime(t *testing.T) {
 	checkout(t, origin, ws)
 	before := time.Now().Add(-time.Minute)
 
-	done, restored, tracked, err := restoreWorkspaceMtimes(ws, cache)
-	if err != nil || !done {
-		t.Fatalf("restore: done=%v err=%v", done, err)
+	res, err := restoreWorkspaceMtimes(ws, cache)
+	if err != nil || !res.Done {
+		t.Fatalf("restore: %+v err=%v", res, err)
 	}
-	if restored != 2 || tracked != 3 {
-		t.Errorf("restored %d of %d, want 2 of 3", restored, tracked)
+	if res.Restored != 2 || res.Tracked != 3 {
+		t.Errorf("restored %d of %d, want 2 of 3", res.Restored, res.Tracked)
 	}
 	for _, p := range []string{"a.txt", "sub/b.txt"} {
-		if got := mtime(t, filepath.Join(ws, p)); !got.Equal(longAgo) {
-			t.Errorf("%s mtime = %v, want %v", p, got, longAgo)
+		if got := mtime(t, filepath.Join(ws, p)); !got.Equal(old[p]) {
+			t.Errorf("%s mtime = %v, want %v", p, got, old[p])
 		}
 	}
 	if got := mtime(t, filepath.Join(ws, "c.txt")); got.Before(before) {
@@ -119,9 +121,9 @@ func TestMtimes_DirtyFilesAreNotRecorded(t *testing.T) {
 		t.Fatalf("record: n=%d err=%v, want 1", n, err)
 	}
 	checkout(t, origin, ws)
-	_, restored, _, err := restoreWorkspaceMtimes(ws, cache)
-	if err != nil || restored != 1 {
-		t.Fatalf("restore: restored=%d err=%v, want 1 (a.txt only)", restored, err)
+	res, err := restoreWorkspaceMtimes(ws, cache)
+	if err != nil || res.Restored != 1 {
+		t.Fatalf("restore: restored=%d err=%v, want 1 (a.txt only)", res.Restored, err)
 	}
 }
 
@@ -135,17 +137,17 @@ func TestMtimes_DirtyFilesAreNotRestored(t *testing.T) {
 	}
 	checkout(t, origin, ws)
 	mustWriteFile(t, filepath.Join(ws, "a.txt"), "edited before the restore")
-	_, restored, _, err := restoreWorkspaceMtimes(ws, cache)
-	if err != nil || restored != 0 {
-		t.Fatalf("restore: restored=%d err=%v, want 0", restored, err)
+	res, err := restoreWorkspaceMtimes(ws, cache)
+	if err != nil || res.Restored != 0 {
+		t.Fatalf("restore: restored=%d err=%v, want 0", res.Restored, err)
 	}
 }
 
 func TestMtimes_WaitsForACheckout(t *testing.T) {
 	ws, cache := t.TempDir(), t.TempDir()
-	done, _, _, err := restoreWorkspaceMtimes(ws, cache)
-	if err != nil || done {
-		t.Fatalf("restore on an empty workspace: done=%v err=%v, want not done", done, err)
+	res, err := restoreWorkspaceMtimes(ws, cache)
+	if err != nil || res.Done {
+		t.Fatalf("restore on an empty workspace: %+v err=%v, want not done", res, err)
 	}
 	if n, err := recordWorkspaceMtimes(ws, cache); err != nil || n != 0 {
 		t.Fatalf("record on an empty workspace: n=%d err=%v", n, err)
@@ -160,9 +162,9 @@ func TestMtimes_NoRecordIsANoOp(t *testing.T) {
 	ws := filepath.Join(t.TempDir(), "workspace")
 	checkout(t, origin, ws)
 	before := mtime(t, filepath.Join(ws, "a.txt"))
-	done, restored, _, err := restoreWorkspaceMtimes(ws, t.TempDir())
-	if err != nil || !done || restored != 0 {
-		t.Fatalf("restore with no record: done=%v restored=%d err=%v", done, restored, err)
+	res, err := restoreWorkspaceMtimes(ws, t.TempDir())
+	if err != nil || !res.Done || res.Restored != 0 {
+		t.Fatalf("restore with no record: %+v err=%v", res, err)
 	}
 	if got := mtime(t, filepath.Join(ws, "a.txt")); !got.Equal(before) {
 		t.Errorf("mtime changed without a record: %v -> %v", before, got)
@@ -176,15 +178,87 @@ func TestMtimes_BadRecordIsReportedAndSettled(t *testing.T) {
 	checkout(t, origin, ws)
 	mustMkdir(t, filepath.Join(cache, ".drawbar"))
 	mustWriteFile(t, filepath.Join(cache, mtimesRecordPath), "{not json")
-	done, restored, _, err := restoreWorkspaceMtimes(ws, cache)
-	if err == nil || !done || restored != 0 {
-		t.Fatalf("restore with a bad record: done=%v restored=%d err=%v", done, restored, err)
+	res, err := restoreWorkspaceMtimes(ws, cache)
+	if err == nil || !res.Done || res.Restored != 0 {
+		t.Fatalf("restore with a bad record: %+v err=%v", res, err)
+	}
+}
+
+func TestMtimes_TiesAreBrokenByPath(t *testing.T) {
+	origin := newOrigin(t, map[string]string{"a": "a", "b": "b", "c": "c"})
+	ws := filepath.Join(t.TempDir(), "workspace")
+	checkout(t, origin, ws)
+	// A coarse clock gives the whole checkout one mtime.
+	for _, p := range []string{"a", "b", "c"} {
+		if err := os.Chtimes(filepath.Join(ws, p), longAgo, longAgo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := restoreWorkspaceMtimes(ws, t.TempDir())
+	if err != nil || res.Retied != 2 {
+		t.Fatalf("restore: %+v err=%v, want 2 moved", res, err)
+	}
+	for i, p := range []string{"a", "b", "c"} {
+		want := longAgo.Add(time.Duration(i))
+		if got := mtime(t, filepath.Join(ws, p)); !got.Equal(want) {
+			t.Errorf("%s mtime = %v, want %v", p, got, want)
+		}
+	}
+
+	// Recorded and restored, the untied mtimes stay put.
+	cache := t.TempDir()
+	if _, err := recordWorkspaceMtimes(ws, cache); err != nil {
+		t.Fatal(err)
+	}
+	checkout(t, origin, ws)
+	res, err = restoreWorkspaceMtimes(ws, cache)
+	if err != nil || res.Restored != 3 || res.Retied != 0 {
+		t.Fatalf("restore: %+v err=%v, want 3 restored, none moved", res, err)
+	}
+	if got := mtime(t, filepath.Join(ws, "c")); !got.Equal(longAgo.Add(2)) {
+		t.Errorf("c mtime = %v, want %v", got, longAgo.Add(2))
+	}
+}
+
+func TestMtimes_DirectoriesRestoredOnlyWithTheSameEntries(t *testing.T) {
+	origin := newOrigin(t, map[string]string{"same/a": "a", "grown/b": "b"})
+	ws := filepath.Join(t.TempDir(), "workspace")
+	cache := t.TempDir()
+	checkout(t, origin, ws)
+	// The build writes an untracked file into grown/.
+	mustWriteFile(t, filepath.Join(ws, "grown", "generated"), "g")
+	for _, d := range []string{"same", "grown"} {
+		if err := os.Chtimes(filepath.Join(ws, d), longAgo, longAgo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := recordWorkspaceMtimes(ws, cache); err != nil {
+		t.Fatal(err)
+	}
+
+	checkout(t, origin, ws)
+	before := time.Now().Add(-time.Minute)
+	res, err := restoreWorkspaceMtimes(ws, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mtime(t, filepath.Join(ws, "same")); !got.Equal(longAgo) {
+		t.Errorf("same/ mtime = %v, want %v", got, longAgo)
+	}
+	// grown/ lacks the generated file now, so whatever watched it must
+	// see it as changed.
+	if got := mtime(t, filepath.Join(ws, "grown")); got.Before(before) {
+		t.Errorf("grown/ got an old mtime %v though its entries differ", got)
+	}
+	if res.Dirs < 1 {
+		t.Errorf("restored %d directories, want same/ at least", res.Dirs)
 	}
 }
 
 // TestMtimes_CargoKeepsUnchangedCratesFresh is the end-to-end reason for
 // the feature: a fresh checkout over a restored target/ builds nothing
-// but the crates whose sources changed.
+// but the crates whose sources changed. Each job checks out with one
+// mtime for every file, as a coarse clock does.
 func TestMtimes_CargoKeepsUnchangedCratesFresh(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds with cargo")
@@ -196,21 +270,63 @@ func TestMtimes_CargoKeepsUnchangedCratesFresh(t *testing.T) {
 	if err := probe.Run(); err != nil {
 		t.Skip("cargo not available")
 	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no cc to link build scripts")
+	}
+	pkg := func(name string) string {
+		return "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+	}
 	origin := newOrigin(t, map[string]string{
-		"Cargo.toml":      "[workspace]\nmembers = [\"liba\", \"libb\"]\nresolver = \"2\"\n",
-		"liba/Cargo.toml": "[package]\nname = \"liba\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		"Cargo.toml": "[workspace]\nmembers = [\"liba\", \"libb\", \"bs\", \"watch\", \"gen\"]\nresolver = \"2\"\n",
+		".gitignore": "/target\n/gen/out/generated\n",
+		// Plain crates, fingerprinted by rustc's dep-info.
+		"liba/Cargo.toml": pkg("liba"),
 		"liba/src/lib.rs": "pub fn a() -> u32 { 1 }\n",
-		"libb/Cargo.toml": "[package]\nname = \"libb\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		"libb/Cargo.toml": pkg("libb"),
 		"libb/src/lib.rs": "pub fn b() -> u32 { 2 }\n",
-		".gitignore":      "/target\n",
+		// A build script without rerun-if-changed: cargo fingerprints
+		// the package's newest file and its path.
+		"bs/Cargo.toml": pkg("bs"),
+		"bs/build.rs":   "fn main() {}\n",
+		"bs/src/lib.rs": "pub fn c() -> u32 { 3 }\n",
+		"bs/src/x.rs":   "\n",
+		"bs/src/y.rs":   "\n",
+		"bs/README.md":  "bs\n",
+		"bs/data/z.txt": "z\n",
+		// rerun-if-changed on a directory: its own mtime counts.
+		"watch/Cargo.toml":   pkg("watch"),
+		"watch/build.rs":     "fn main() { println!(\"cargo:rerun-if-changed=data\"); }\n",
+		"watch/src/lib.rs":   "pub fn d() -> u32 { 4 }\n",
+		"watch/data/one.txt": "1\n",
+		// A build script that writes an untracked file into the source
+		// tree: the next checkout lacks it, so it must run again.
+		"gen/Cargo.toml": pkg("gen"),
+		"gen/build.rs": "fn main() {\n" +
+			"    println!(\"cargo:rerun-if-changed=out\");\n" +
+			"    std::fs::write(\"out/generated\", \"g\").unwrap();\n}\n",
+		"gen/src/lib.rs": "pub fn e() -> u32 { 5 }\n",
+		"gen/out/.keep":  "",
 	})
 	root := t.TempDir()
 	ws := filepath.Join(root, "workspace")
 	cache := filepath.Join(root, "cache")
 	mustMkdir(t, cache)
+	crates := []string{"liba", "libb", "bs", "watch", "gen"}
 
-	build := func() string {
+	// job checks out, restores, builds and records, and returns the
+	// crates cargo compiled.
+	job := func() map[string]bool {
 		t.Helper()
+		checkout(t, origin, ws)
+		now := time.Now() // one for all: a tie on every file
+		for _, p := range strings.Fields(gitT(t, ws, "ls-files")) {
+			if err := os.Chtimes(filepath.Join(ws, p), now, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := restoreWorkspaceMtimes(ws, cache); err != nil {
+			t.Fatal(err)
+		}
 		cmd := exec.Command("cargo", "build", "-v", "--offline")
 		cmd.Dir = ws
 		cmd.Env = append(os.Environ(), "CARGO_TARGET_DIR="+filepath.Join(cache, "target"))
@@ -218,53 +334,41 @@ func TestMtimes_CargoKeepsUnchangedCratesFresh(t *testing.T) {
 		if err != nil {
 			t.Fatalf("cargo build: %v\n%s", err, out)
 		}
-		return string(out)
+		if _, err := recordWorkspaceMtimes(ws, cache); err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]bool{}
+		for _, c := range crates {
+			if strings.Contains(string(out), "Compiling "+c+" ") {
+				got[c] = true
+			} else if !strings.Contains(string(out), "Fresh "+c+" ") {
+				t.Fatalf("%s neither Compiling nor Fresh:\n%s", c, out)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(ws, "gen", "out", "generated")); err != nil {
+			t.Fatalf("gen's build script output is missing: %v", err)
+		}
+		return got
 	}
-	compiled := func(out, crate string) bool { return strings.Contains(out, "Compiling "+crate+" ") }
-	fresh := func(out, crate string) bool { return strings.Contains(out, "Fresh "+crate+" ") }
-
-	// Job 1: cold build, then record.
-	checkout(t, origin, ws)
-	out := build()
-	if !compiled(out, "liba") || !compiled(out, "libb") {
-		t.Fatalf("cold build compiled neither crate:\n%s", out)
-	}
-	if _, err := recordWorkspaceMtimes(ws, cache); err != nil {
-		t.Fatal(err)
-	}
-
-	// Without the restore, a fresh checkout recompiles everything: this is
-	// the bug.
-	checkout(t, origin, ws)
-	out = build()
-	if !compiled(out, "liba") || !compiled(out, "libb") {
-		t.Fatalf("expected a fresh checkout to recompile both crates:\n%s", out)
-	}
-	if _, err := recordWorkspaceMtimes(ws, cache); err != nil {
-		t.Fatal(err)
-	}
-
-	// Job 2, same commit: nothing recompiles.
-	checkout(t, origin, ws)
-	if _, _, _, err := restoreWorkspaceMtimes(ws, cache); err != nil {
-		t.Fatal(err)
-	}
-	out = build()
-	if !fresh(out, "liba") || !fresh(out, "libb") {
-		t.Fatalf("expected both crates Fresh after the restore:\n%s", out)
-	}
-	if _, err := recordWorkspaceMtimes(ws, cache); err != nil {
-		t.Fatal(err)
+	want := func(got map[string]bool, compiled ...string) {
+		t.Helper()
+		w := map[string]bool{}
+		for _, c := range compiled {
+			w[c] = true
+		}
+		for _, c := range crates {
+			if got[c] != w[c] {
+				t.Errorf("%s compiled=%v, want %v", c, got[c], w[c])
+			}
+		}
 	}
 
-	// Job 3, libb changed: only libb recompiles.
+	want(job(), crates...)
+	// Same commit: only gen, whose build script's output isn't in the
+	// checkout.
+	want(job(), "gen")
+	want(job(), "gen")
+	// libb changed.
 	commitFiles(t, origin, map[string]string{"libb/src/lib.rs": "pub fn b() -> u32 { 3 }\n"})
-	checkout(t, origin, ws)
-	if _, _, _, err := restoreWorkspaceMtimes(ws, cache); err != nil {
-		t.Fatal(err)
-	}
-	out = build()
-	if !fresh(out, "liba") || !compiled(out, "libb") {
-		t.Fatalf("expected liba Fresh and libb recompiled:\n%s", out)
-	}
+	want(job(), "libb", "gen")
 }
