@@ -349,6 +349,10 @@ func runEntrypoint(manifestPath, workDir string) bool {
 	// the next job restoring this cache (#38).
 	if len(manifest.CachePaths) > 0 {
 		recordMtimesLogged()
+		// Write the cache back before the controller snapshots it.
+		if err := syncFilesystem(cacheMirrorRoot); err != nil {
+			fmt.Fprintf(stderr(), "warning: failed to sync %s before the snapshot: %v\n", cacheMirrorRoot, err)
+		}
 	}
 
 	// Write final results.
