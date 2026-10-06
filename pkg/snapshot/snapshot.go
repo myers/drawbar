@@ -36,11 +36,14 @@ const (
 	labelRepository   = "drawbar.dev/repository"
 	labelRef          = "drawbar.dev/ref" // HashCacheKey(ref)
 	labelCacheKey     = "drawbar.dev/cache-key"
-	annotationKeyRaw  = "drawbar.dev/cache-key-raw"
+	annotationKeyRaw  = AnnotationKeyRaw
 	annotationRepoRaw = "drawbar.dev/repository-raw"
 	annotationRefRaw  = "drawbar.dev/ref-raw"
 	managerName       = "drawbar"
 )
+
+// AnnotationKeyRaw holds a snapshot's cache key as written, unhashed.
+const AnnotationKeyRaw = "drawbar.dev/cache-key-raw"
 
 // Manager handles workspace snapshot lifecycle.
 type Manager struct {

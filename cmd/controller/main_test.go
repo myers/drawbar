@@ -158,8 +158,8 @@ func TestCleanupOrphanedJobs_NoTaskIDLabel(t *testing.T) {
 
 // TestCleanupOrphanedJobs_CompletedJobLeavesPVC: cleanupOrphanedJobs only
 // targets unfinished Jobs (still-running orphans). A completed Job and
-// its PVC are out of scope — TTLSecondsAfterFinished and the in-handler
-// DeletePVC are responsible for those, not this sweep.
+// its PVC are out of scope: the in-handler DeletePVC and reapCachePVCs,
+// which runs after this sweep at startup (#40), are responsible for those.
 func TestCleanupOrphanedJobs_CompletedJobLeavesPVC(t *testing.T) {
 	ctx := context.Background()
 	ns := "test-ns"

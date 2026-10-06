@@ -279,6 +279,10 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 		"require_sha", cfg.Runner.ActionsRequireSHA,
 		"refresh_interval", cfg.Runner.ActionsRefreshInterval)
 
+	// The tasks this controller is running: a cache PVC of any other task
+	// has leaked (#40).
+	runningTasks := newTaskSet()
+
 	// Set up snapshot manager if enabled.
 	var snapMgr *snapshot.Manager
 	if cfg.Snapshot.Enabled && deps.restConfig != nil {
@@ -302,7 +306,7 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 			"retention_days", cfg.Snapshot.RetentionDays,
 		)
 
-		// Start GC goroutine.
+		// Start GC goroutine: expired snapshots, and leaked cache PVCs (#40).
 		go func() {
 			ticker := time.NewTicker(1 * time.Hour)
 			defer ticker.Stop()
@@ -320,6 +324,7 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 						} else if deleted > 0 {
 							slog.Info("snapshot GC completed", "namespace", ns, "deleted", deleted)
 						}
+						reapCachePVCs(ctx, deps.k8sClient, ns, runningTasks)
 					}
 				}
 			}
@@ -386,6 +391,7 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 
 		JobServiceAccount: cfg.Runner.JobServiceAccount,
 		BuildKitNamespace: nss.BuildKit,
+		RunningTasks:      runningTasks,
 	})
 
 	// Create poller.
@@ -403,6 +409,9 @@ func run(ctx context.Context, cfg *config.Config, deps runDeps) error {
 	// orphans too.
 	for _, ns := range nss.all() {
 		cleanupOrphanedJobs(ctx, deps.k8sClient, ns, serverClient)
+		if snapMgr != nil {
+			reapCachePVCs(ctx, deps.k8sClient, ns, runningTasks)
+		}
 	}
 
 	// Start health server. Liveness reflects poll-loop liveness so kubelet
@@ -892,6 +901,9 @@ type TaskHandlerConfig struct {
 	// Security baseline rejects, so the namespace for everything else can
 	// enforce baseline (#18).
 	BuildKitNamespace string
+	// RunningTasks, when set, tracks the tasks this controller is running,
+	// so a cache PVC whose task isn't among them can be reaped (#40).
+	RunningTasks *taskSet
 }
 
 // makeTaskHandler returns a TaskHandler that executes workflow jobs as k8s Jobs.
@@ -900,6 +912,10 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 		if cfg.ActiveJobs != nil {
 			cfg.ActiveJobs.Add(1)
 			defer cfg.ActiveJobs.Add(-1)
+		}
+		if cfg.RunningTasks != nil {
+			cfg.RunningTasks.add(task.GetId())
+			defer cfg.RunningTasks.remove(task.GetId())
 		}
 		slog.Info("executing task", "id", task.GetId())
 
@@ -1154,13 +1170,21 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 				slog.Warn("no repository or ref in task context; snapshot cache disabled for this job", "task_id", task.GetId())
 			} else if snapshotCacheKey != "" && len(snapshotPaths) > 0 {
 				pvcName := fmt.Sprintf("cache-%d", task.GetId())
+				// A leaked cache PVC holds a quota slot this one may need (#40).
+				if cfg.RunningTasks != nil {
+					reapCachePVCs(ctx, cfg.K8sClient, ns, cfg.RunningTasks)
+				}
+				// A job that can't have its cache fails rather than run cold:
+				// a cold run passed off as warm is worse than a red one (#40).
 				snap, err := snapMgr.FindSnapshot(ctx, snapScope.Repo, snapScope.ReadRefs, snapshotCacheKey, restoreKeys)
 				if err != nil {
-					slog.Warn("snapshot lookup failed", "error", err)
+					slog.Error("snapshot lookup failed", "task_id", task.GetId(), "error", err)
+					rep.AddLog(fmt.Sprintf("drawbar: failed to look up the workspace cache: %v", err))
+					rep.Close(ctx, runnerv1.Result_RESULT_FAILURE)
+					return
 				}
-				// Tag the PVC with the task-id so cleanupOrphanedJobs can find
-				// and delete leftover PVCs after a controller restart that
-				// occurred while a task was running (bug 018, finding B).
+				// Tag the PVC with the task-id so the reaper can tell it from
+				// a leaked one (bug 018 finding B, #40).
 				taskIDLabel := snapshot.WithLabel("drawbar.dev/task-id", fmt.Sprintf("%d", task.GetId()))
 				if snap != nil {
 					_, err = snapMgr.CreatePVCFromSnapshot(ctx, snap, pvcName, taskIDLabel)
@@ -1168,11 +1192,27 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 					_, err = snapMgr.CreateEmptyPVC(ctx, pvcName, taskIDLabel)
 				}
 				if err != nil {
-					slog.Warn("failed to create snapshot cache PVC", "error", err)
+					slog.Error("failed to create snapshot cache PVC", "task_id", task.GetId(), "error", err)
+					rep.AddLog(fmt.Sprintf("drawbar: failed to create the workspace cache volume: %v", err))
+					rep.Close(ctx, runnerv1.Result_RESULT_FAILURE)
+					return
+				}
+				snapshotPVCName = pvcName
+				// However the handler returns, the PVC goes with it.
+				defer func() {
+					delCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					if err := snapMgr.DeletePVC(delCtx, pvcName); err != nil && !apierrors.IsNotFound(err) {
+						slog.Warn("failed to delete cache PVC", "task_id", task.GetId(), "pvc", pvcName, "error", err)
+					}
+				}()
+				slog.Info("snapshot cache PVC ready", "pvc", pvcName, "paths", snapshotPaths,
+					"restored", snap != nil)
+				if snap != nil {
+					rep.AddLog(fmt.Sprintf("drawbar: workspace cache restored from snapshot %s (key %s)",
+						snap.Name, snap.Annotations[snapshot.AnnotationKeyRaw]))
 				} else {
-					snapshotPVCName = pvcName
-					slog.Info("snapshot cache PVC ready", "pvc", pvcName, "paths", snapshotPaths,
-						"restored", snap != nil)
+					rep.AddLog(fmt.Sprintf("drawbar: no workspace snapshot matches key %s; starting with an empty cache", snapshotCacheKey))
 				}
 			}
 		}
@@ -1304,6 +1344,9 @@ func makeTaskHandler(cfg TaskHandlerConfig) server.TaskHandler {
 					}
 				}
 			}
+			// The finished pod still mounts the PVC: until it is gone the
+			// PVC sits in Terminating and holds a quota slot (#40).
+			releaseJobPods(ctx, cfg.K8sClient, ns, created.Name)
 			if err := snapMgr.DeletePVC(ctx, snapshotPVCName); err != nil {
 				slog.Warn("failed to delete cache PVC", "error", err)
 			}

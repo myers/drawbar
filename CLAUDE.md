@@ -164,6 +164,14 @@ confusion:
    for ZFS-backed CSI drivers where snapshot/clone is O(1). Bind-mounts
    declared paths (e.g. `target/`, `node_modules/`) into `/workspace`.
    Disabled by default; requires a snapshot-capable CSI driver.
+   Each job's volume is `cache-<task>`, labelled with its task id. At job
+   end the controller snapshots it, deletes the finished pod (else
+   pvc-protection keeps the PVC Terminating until the Job's TTL) and the
+   PVC. `reapCachePVCs` deletes any `cache-<task>` whose task the
+   controller isn't running, at startup, hourly and before each new one.
+   A job whose cache volume can't be looked up or created fails with the
+   reason in its log rather than run cold; the job log says which
+   snapshot it restored, or that it started empty (#40).
    The entrypoint also keeps sources' mtimes across jobs (#38,
    `cmd/entrypoint/mtimes.go`): at job end it records each clean tracked
    file's blob id and mtime in `/cache/.drawbar/workspace-mtimes.json`;

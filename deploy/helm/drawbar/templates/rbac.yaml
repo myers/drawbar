@@ -86,9 +86,11 @@ rules:
   - apiGroups: ["batch"]
     resources: ["jobs"]
     verbs: ["create", "list", "delete"]
+  # delete: a finished job's pod goes as soon as its cache is snapshotted,
+  # so it stops holding the cache PVC (#40).
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list"]
+    verbs: ["get", "list", "delete"]
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
