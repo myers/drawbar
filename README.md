@@ -45,7 +45,7 @@ drawbar replaces DinD with native Kubernetes primitives:
 ## Quick Start
 
 ```bash
-helm install runner oci://fj.monoloco.net/chaos-inc/drawbar \
+helm install runner oci://ghcr.io/myers/charts/drawbar --version 0.1.0 \
   --namespace drawbar --create-namespace \
   --set server.url=https://gitea.example.com \
   --set server.registrationToken=<token>
@@ -236,8 +236,8 @@ jobs:
 
 | Value | Description | Default |
 |---|---|---|
-| `image.repository` | Controller image | `fj.monoloco.net/chaos-inc/drawbar` |
-| `image.tag` | Image tag | `latest` |
+| `image.repository` | Controller image | `ghcr.io/myers/drawbar` |
+| `image.tag` | Image tag (empty = chart `appVersion`) | `""` |
 | `image.pullPolicy` | Image pull policy | `IfNotPresent` |
 | `server.url` | Gitea/Forgejo instance URL | (required) |
 | `server.registrationToken` | Runner registration token | (required for first install) |

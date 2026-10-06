@@ -1,5 +1,5 @@
 image:
-  repository: fj.monoloco.net/chaos-inc/drawbar
+  repository: ghcr.io/myers/drawbar
   # Empty = the chart's appVersion, which CI sets to the image tag built from
   # the same commit. Never "latest": a moving tag with IfNotPresent never
   # redeploys and does not say what runs.
