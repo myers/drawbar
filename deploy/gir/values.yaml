@@ -38,7 +38,11 @@ runner:
   name: k8s-runner
   labels:
     - "ubuntu-latest:docker://node:24-trixie"
-  capacity: 2
+  # One job at a time across gir: each job requests 32Gi, two never fit in
+  # the pod fence together, and a second job at capacity 2 sat Pending in
+  # k8s, spending its wait and deadline clocks. At 1 the next job waits
+  # queued in Gitea instead, where neither clock runs.
+  capacity: 1
   fetchInterval: 2s
   fetchTimeout: 30s
   timeout: 90m
@@ -47,12 +51,12 @@ runner:
   # from it; the old manifest left the kubelet default of 30s, which SIGKILLed
   # the drain before it could report or delete anything.
   shutdownTimeout: 5m
-  # A pod unschedulable this long fails its job (#28). gir has ~57Gi of
-  # allocatable memory free with no jobs and each runner requests 32Gi, so
-  # with capacity 2 the second job routinely waits for the first to finish;
-  # the chart's 10m would fail it behind any long build. The Job's
-  # activeDeadlineSeconds (timeout, 90m) counts the wait too. Image pull
-  # and crash-loop thresholds keep the chart defaults.
+  # A pod unschedulable this long fails its job (#28). At capacity 1 no
+  # drawbar job waits behind another in k8s; what can still leave a pod
+  # Pending is memory held by Woodpecker jobs or other pods in the fence,
+  # and the chart's 10m would fail it behind any long Woodpecker build. The
+  # Job's activeDeadlineSeconds (timeout, 90m) counts the wait too. Image
+  # pull and crash-loop thresholds keep the chart defaults.
   unschedulableTimeout: 60m
   # No gitCloneUrl: it defaults to server.url. Job pods get it as
   # ACTIONS_RUNTIME_URL/ACTIONS_RESULTS_URL and send their runtime token to
@@ -129,9 +133,11 @@ snapshot:
 log:
   level: debug
 
-# Per job namespace: one cache-<task> per running job (snapshot.size,
-# 100Gi) at capacity 2, plus room for one leaked by a crash. A leak past that
-# makes jobs run without their snapshot cache instead of eating rpool.
+# Per job namespace: one cache-<task> for the running job (snapshot.size,
+# 100Gi; capacity 1), plus room for two left by crashes before the reaper
+# frees them (#40). Sized for capacity 2 and kept: a job that can't get its
+# cache volume fails, so the slack is cheaper than tight. A leak past it
+# fails jobs instead of eating rpool.
 # (drawbar-cache stays in gitea, outside any quota, as it was before #5.)
 storageQuota:
   enabled: true
@@ -189,10 +195,11 @@ jobLimitRange:
     memory: 32Gi
     ephemeral-storage: 50Gi
 
-# Per job namespace: two jobs (capacity 2) of runner 10 CPU / 32Gi plus a
-# 4 CPU / 8Gi service and drawbar's helpers each come to ~29 CPU / ~81Gi.
-# The cap keeps job pods made outside the controller from taking the rest
-# of gir's 64 CPU / 123Gi (big CI builds are what hang gir).
+# Per job namespace: one job (capacity 1) of runner 10 CPU / 32Gi plus a
+# 4 CPU / 8Gi service and drawbar's helpers comes to ~15 CPU / ~41Gi. The
+# cap was sized for two such jobs and kept as a backstop; capacity is what
+# holds drawbar to one. It keeps job pods made outside the controller from
+# taking the rest of gir's 64 CPU / 123Gi (big CI builds are what hang gir).
 jobComputeQuota:
   enabled: true
   hard:
