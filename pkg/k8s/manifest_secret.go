@@ -43,6 +43,9 @@ func BuildManifestSecret(cfg JobConfig) (*corev1.Secret, error) {
 		for _, e := range serviceSecretEnv(i, svc) {
 			data[e.key] = []byte(e.value)
 		}
+		if svc.SubIDs != "" {
+			data[serviceSubIDsKey(i)] = []byte(svc.SubIDs)
+		}
 	}
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
@@ -77,6 +80,11 @@ func serviceSecretEnv(i int, svc ServiceSpec) []secretEnvVar {
 		out[j] = secretEnvVar{name: name, key: fmt.Sprintf("service-%d-env-%d", i, j), value: svc.SecretEnv[name]}
 	}
 	return out
+}
+
+// serviceSubIDsKey is the manifest Secret key holding cfg.Services[i].SubIDs.
+func serviceSubIDsKey(i int) string {
+	return fmt.Sprintf("service-%d-subids", i)
 }
 
 // CreateJob creates job, then each of secrets (the pull Secrets and the

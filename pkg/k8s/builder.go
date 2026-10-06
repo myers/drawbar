@@ -41,6 +41,10 @@ type ServiceSpec struct {
 	// Resources replaces JobConfig.ServiceResources for this service (its
 	// --cpus/--memory, capped at those). nil = ServiceResources.
 	Resources *corev1.ResourceRequirements
+	// SubIDs, if set, replaces the container's /etc/subuid and /etc/subgid
+	// (#41). It travels in the manifest Secret under serviceSubIDsKey and
+	// is mounted from a volume that projects only that key.
+	SubIDs string
 }
 
 // JobSecretMount describes a k8s Secret to mount into job pods.
@@ -295,6 +299,20 @@ func BuildJob(cfg JobConfig) (*batchv1.Job, error) {
 		}
 		for _, port := range svc.Ports {
 			container.Ports = append(container.Ports, corev1.ContainerPort{ContainerPort: port})
+		}
+		if svc.SubIDs != "" {
+			name := fmt.Sprintf("svc-%d-subids", i)
+			volumes = append(volumes, corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+				SecretName: ManifestSecretName(cfg.TaskID),
+				Items:      []corev1.KeyToPath{{Key: serviceSubIDsKey(i), Path: "subids"}},
+				// 0444: newuidmap reads it as the image's user, no fsGroup.
+				DefaultMode: ptr.To[int32](0o444),
+			}}})
+			for _, path := range []string{"/etc/subuid", "/etc/subgid"} {
+				container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
+					Name: name, MountPath: path, SubPath: "subids", ReadOnly: true,
+				})
+			}
 		}
 		if len(svc.Cmd) > 0 {
 			container.Command = svc.Cmd

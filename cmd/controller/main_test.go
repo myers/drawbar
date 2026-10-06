@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1321,6 +1322,38 @@ func TestConvertServices_BuildKitAutoDetect(t *testing.T) {
 
 	// Cmd should remain empty (don't override image entrypoint).
 	assert.Empty(t, svc.Cmd)
+}
+
+// The rootless image's /etc/subuid gives rootlesskit 100000:65536, outside
+// a job pod's user namespace (ids 0-65535 at the kubelet's default
+// idsPerPod), so newuidmap fails with EPERM (#41). The sidecar's SubIDs
+// must fit inside that namespace, skip the image user's own uid 1000
+// (rootlesskit maps it to root itself), and still give the build ids up
+// to 65534 (nobody).
+func TestConvertServices_BuildKitSubIDsFitPodUserNamespace(t *testing.T) {
+	services := map[string]*model.ContainerSpec{
+		"buildkit": {Image: "moby/buildkit:v0.32.2-rootless", Ports: []string{"1234"}},
+	}
+	result, err := convertServices(services, testEvaluator(nil), corev1.ResourceRequirements{}, &containerSetup{})
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	require.NotEmpty(t, result[0].SubIDs)
+
+	total := 0
+	for _, line := range strings.Split(strings.TrimSpace(result[0].SubIDs), "\n") {
+		f := strings.Split(line, ":")
+		require.Len(t, f, 3, line)
+		assert.Equal(t, "user", f[0], "the rootless image runs as user")
+		start, err := strconv.Atoi(f[1])
+		require.NoError(t, err)
+		count, err := strconv.Atoi(f[2])
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, start, 1, line)
+		assert.LessOrEqual(t, start+count, 65536, "%s must fit the pod's 65536 ids", line)
+		assert.False(t, start <= 1000 && 1000 < start+count, "%s must not hold uid 1000", line)
+		total += count
+	}
+	assert.Equal(t, 65534, total, "inner ids 1-65534 besides root")
 }
 
 func TestConvertServices_BuildKitNoDoubleInject(t *testing.T) {

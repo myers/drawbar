@@ -1574,6 +1574,12 @@ func isBuildKitImage(image string) bool {
 	return false
 }
 
+// buildKitSubIDs are the rootless BuildKit image user's subordinate ids
+// (#41): every id of a 65536-id pod user namespace except 0 and the user's
+// own 1000, which rootlesskit maps to root. The build gets ids 0-65534, so
+// files owned by nobody (65534) still extract.
+const buildKitSubIDs = "user:1:999\nuser:1001:64535\n"
+
 // applyBuildKitDefaults sets the SecurityContext and command flags needed for
 // BuildKit in k8s. The rootless image (moby/buildkit:rootless) uses rootlesskit
 // which invokes newuidmap/newgidmap — these setuid helpers need SETUID+SETGID
@@ -1584,7 +1590,14 @@ func isBuildKitImage(image string) bool {
 // kernel context and don't trip the host AppArmor profile that previously
 // blocked them. --oci-worker-no-process-sandbox avoids needing SYS_ADMIN
 // for the OCI worker.
+//
+// The rootless image's /etc/subuid and /etc/subgid give rootlesskit
+// 100000:65536, which lies outside a job pod's user namespace: with
+// hostUsers: false and the kubelet's default idsPerPod, the pod has ids
+// 0-65535 only, and newuidmap's write fails with EPERM (#41). buildKitSubIDs
+// replaces both files with ranges inside the pod's ids.
 func applyBuildKitDefaults(svc *k8s.ServiceSpec) {
+	svc.SubIDs = buildKitSubIDs
 	svc.SecurityContext = &corev1.SecurityContext{
 		AllowPrivilegeEscalation: ptr.To(true), // needed for newuidmap (setuid binary)
 		Capabilities: &corev1.Capabilities{

@@ -9,6 +9,7 @@ import (
 	"github.com/myers/drawbar/pkg/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -136,4 +137,50 @@ func TestBuildJob_ServiceSecretEnvFromManifestSecret(t *testing.T) {
 		"svc-db/B":                 "hunter2-b",
 		"svc-cache/TOKEN":          "hunter2-cache",
 	}, got)
+}
+
+// A service's SubIDs replace its /etc/subuid and /etc/subgid (#41). They
+// come from the task's manifest Secret through a volume that projects only
+// that key, so the service never sees the manifest or other services' env.
+func TestBuildJob_ServiceSubIDsFromManifestSecret(t *testing.T) {
+	cfg := manifestTestConfig()
+	cfg.Services = []ServiceSpec{
+		{Name: "db", Image: "postgres:16", SecretEnv: map[string]string{"POSTGRES_PASSWORD": "hunter2-db"}},
+		{Name: "bk", Image: "moby/buildkit:rootless", SubIDs: "user:1:999\nuser:1001:64535\n"},
+	}
+	job, err := BuildJob(cfg)
+	require.NoError(t, err)
+	secret, err := BuildManifestSecret(cfg)
+	require.NoError(t, err)
+
+	containers := map[string]corev1.Container{}
+	for _, c := range job.Spec.Template.Spec.InitContainers {
+		containers[c.Name] = c
+	}
+	for _, m := range containers["svc-db"].VolumeMounts {
+		assert.NotContains(t, []string{"/etc/subuid", "/etc/subgid"}, m.MountPath, "a service without SubIDs keeps the image's")
+	}
+
+	volumes := map[string]corev1.Volume{}
+	for _, v := range job.Spec.Template.Spec.Volumes {
+		volumes[v.Name] = v
+	}
+	mounted := map[string]bool{}
+	for _, m := range containers["svc-bk"].VolumeMounts {
+		if m.MountPath != "/etc/subuid" && m.MountPath != "/etc/subgid" {
+			continue
+		}
+		mounted[m.MountPath] = true
+		assert.True(t, m.ReadOnly, m.MountPath)
+		v, ok := volumes[m.Name]
+		require.True(t, ok, "volume %s", m.Name)
+		require.NotNil(t, v.Secret, m.Name)
+		assert.Equal(t, "drawbar-manifest-7", v.Secret.SecretName)
+		require.Len(t, v.Secret.Items, 1, "the volume must project only the SubIDs key")
+		assert.Equal(t, v.Secret.Items[0].Path, m.SubPath)
+		assert.Equal(t, "user:1:999\nuser:1001:64535\n", string(secret.Data[v.Secret.Items[0].Key]))
+		require.NotNil(t, v.Secret.DefaultMode)
+		assert.Equal(t, int32(0o444), *v.Secret.DefaultMode, "newuidmap runs as the image's user")
+	}
+	assert.Equal(t, map[string]bool{"/etc/subuid": true, "/etc/subgid": true}, mounted)
 }

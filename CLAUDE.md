@@ -289,7 +289,10 @@ exists.
     chart's `<fullname>-<ns>-buildkit-only` ValidatingAdmissionPolicy puts
     the rest of baseline back there (Unconfined only on a moby/buildkit
     container, `hostUsers: false` required). Keep its image regex in step
-    with `isBuildKitImage`.
+    with `isBuildKitImage`. Its `/etc/subuid` and `/etc/subgid` are
+    replaced (`ServiceSpec.SubIDs`, from the manifest Secret) with ranges
+    inside the pod's 65536-id user namespace; the image's `100000:65536`
+    lies outside it and newuidmap fails with EPERM (#41).
 - **Namespaces** (#18): the controller runs in the release namespace
   (credentials Secret, cache PVC); jobs run in `--job-namespace` and
   `--buildkit-job-namespace`. `--legacy-job-namespaces` are only swept
